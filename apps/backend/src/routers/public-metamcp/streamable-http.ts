@@ -57,21 +57,8 @@ const cleanupSession = async (
   }
 };
 
-// Health check endpoint to monitor sessions
-streamableHttpRouter.get("/health/sessions", (req, res) => {
-  const sessionIds = sessionManager.getSessionIds();
-  const poolStatus = metaMcpServerPool.getPoolStatus();
-
-  res.json({
-    timestamp: new Date().toISOString(),
-    streamableHttpSessions: {
-      count: sessionIds.length,
-      sessionIds: sessionIds,
-    },
-    metaMcpPoolStatus: poolStatus,
-    totalActiveSessions: sessionIds.length + poolStatus.active,
-  });
-});
+// No /health/sessions route. Upstream served one without auth that listed every live session
+// ID, and a session ID is all another key holder needs to attach to someone else's session.
 
 streamableHttpRouter.get(
   "/:endpoint_name/mcp",
@@ -218,7 +205,6 @@ streamableHttpRouter.post(
           res.status(404).json({
             error: "Session not found",
             message: `Transport not found for sessionId ${sessionId}`,
-            available_sessions: sessionManager.getSessionIds(),
             timestamp: new Date().toISOString(),
           });
         } else {
@@ -277,7 +263,6 @@ streamableHttpRouter.delete(
         res.status(200).json({
           message: "Session cleaned up successfully",
           sessionId: sessionId,
-          remainingSessions: sessionManager.getSessionIds(),
         });
       } catch (error) {
         logger.error("Error in public endpoint /mcp DELETE route:", error);
