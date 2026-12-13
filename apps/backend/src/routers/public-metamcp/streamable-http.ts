@@ -13,6 +13,7 @@ import logger from "@/utils/logger";
 
 import { metaMcpServerPool } from "../../lib/metamcp/metamcp-server-pool";
 import { SessionLifetimeManagerImpl } from "../../lib/session-lifetime-manager";
+import { SessionOwners, sessionPrincipal } from "../../lib/session-owner";
 
 const streamableHttpRouter = express.Router();
 
@@ -21,6 +22,22 @@ const sessionManager =
   new SessionLifetimeManagerImpl<StreamableHTTPServerTransport>(
     "StreamableHTTP",
   );
+
+// Who created each session. A session is used only with the key (or OAuth user) that created it,
+// on the endpoint it was created on; anyone else gets the same 404 as an unknown session ID.
+const sessionOwners = new SessionOwners();
+
+// The session's transport, if it exists and belongs to the caller of `req`.
+const ownedTransport = (
+  req: express.Request,
+  sessionId: string | undefined,
+): StreamableHTTPServerTransport | undefined => {
+  if (!sessionId) return undefined;
+  const transport = sessionManager.getSession(sessionId);
+  if (!transport) return undefined;
+  const principal = sessionPrincipal(req as ApiKeyAuthenticatedRequest);
+  return sessionOwners.owns(sessionId, principal) ? transport : undefined;
+};
 
 // Cleanup function for a specific session
 const cleanupSession = async (
@@ -43,6 +60,7 @@ const cleanupSession = async (
 
     // Remove from session manager
     sessionManager.removeSession(sessionId);
+    sessionOwners.delete(sessionId);
 
     // Clean up MetaMCP server pool session
     await metaMcpServerPool.cleanupSession(sessionId);
@@ -52,6 +70,7 @@ const cleanupSession = async (
     logger.error(`Error during cleanup of session ${sessionId}:`, error);
     // Even if cleanup fails, remove the session from manager to prevent memory leaks
     sessionManager.removeSession(sessionId);
+    sessionOwners.delete(sessionId);
     logger.info(`Removed orphaned session ${sessionId} due to cleanup error`);
     throw error;
   }
@@ -78,9 +97,9 @@ streamableHttpRouter.get(
       logger.info(`Looking up existing session: ${sessionId}`);
       logger.info(`Available sessions:`, sessionManager.getSessionIds());
 
-      const transport = sessionManager.getSession(sessionId);
+      const transport = ownedTransport(req, sessionId);
       if (!transport) {
-        logger.info(`Session ${sessionId} not found in session manager`);
+        logger.info(`Session ${sessionId} not found for this caller`);
         res.status(404).end("Session not found");
         return;
       } else {
@@ -114,6 +133,10 @@ streamableHttpRouter.post(
         logger.info(
           `New public endpoint StreamableHttp connection request for ${endpointName} -> namespace ${namespaceUuid}`,
         );
+
+        // Who is creating the session; fails before anything is created if the auth
+        // middleware left the caller's identity out.
+        const principal = sessionPrincipal(authReq);
 
         // Generate session ID upfront
         const newSessionId = randomUUID();
@@ -156,8 +179,9 @@ streamableHttpRouter.post(
           `Session ${newSessionId} will be cleaned up when DELETE request is received`,
         );
 
-        // Store transport reference
+        // Store transport reference, and its owner
         sessionManager.addSession(newSessionId, transport);
+        sessionOwners.set(newSessionId, principal);
 
         logger.info(
           `Public Endpoint Client <-> Proxy sessionId: ${newSessionId} for endpoint ${endpointName} -> namespace ${namespaceUuid}`,
@@ -196,10 +220,10 @@ streamableHttpRouter.post(
         logger.info(`Looking up existing session: ${sessionId}`);
         logger.info(`Available sessions:`, sessionManager.getSessionIds());
 
-        const transport = sessionManager.getSession(sessionId);
+        const transport = ownedTransport(req, sessionId);
         if (!transport) {
           logger.error(
-            `Transport not found for sessionId ${sessionId}. Available sessions:`,
+            `Transport not found for sessionId ${sessionId} and this caller. Available sessions:`,
             sessionManager.getSessionIds(),
           );
           res.status(404).json({
@@ -244,6 +268,17 @@ streamableHttpRouter.delete(
 
     if (sessionId) {
       try {
+        // Only the session's owner may end it. An unknown session and someone else's session
+        // get the same answer.
+        if (!ownedTransport(req, sessionId)) {
+          logger.info(`DELETE: session ${sessionId} not found for this caller`);
+          res.status(404).json({
+            error: "Session not found",
+            message: "Session not found",
+          });
+          return;
+        }
+
         logger.info(`Starting cleanup for session ${sessionId}`);
         logger.info(
           `Available sessions before cleanup:`,
