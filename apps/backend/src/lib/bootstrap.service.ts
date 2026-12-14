@@ -13,6 +13,7 @@ import {
   namespacesTable,
   usersTable,
 } from "../db/schema";
+import { withBootstrapSignup } from "./signup-gate";
 
 /**
  * Environment-based bootstrap for MetaMCP.
@@ -414,7 +415,11 @@ async function ensureUser(
       }),
     });
 
-    const response = await auth.handler(request);
+    // Registration may be closed (BOOTSTRAP_DISABLE_REGISTRATION_UI=true from the first boot);
+    // this sign-up, for this email only, goes through anyway.
+    const response = await withBootstrapSignup(email, () =>
+      auth.handler(request),
+    );
     if (!response.ok) {
       const body = await response.text().catch(() => "");
       console.warn(

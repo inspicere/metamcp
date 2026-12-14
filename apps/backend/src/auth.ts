@@ -5,6 +5,7 @@ import { genericOAuth, GenericOAuthConfig } from "better-auth/plugins";
 import { db } from "./db/index";
 import * as schema from "./db/schema";
 import { configService } from "./lib/config.service";
+import { checkSignupAllowed } from "./lib/signup-gate";
 import logger from "./utils/logger";
 
 // Provide default values for development
@@ -132,28 +133,14 @@ export const auth = betterAuth({
     user: {
       create: {
         before: async (user, context) => {
-          // Check if signup is disabled based on the registration method
-          const isSignupDisabled = await configService.isSignupDisabled();
-          const isSsoSignupDisabled = await configService.isSsoSignupDisabled();
-
-          // Determine if this is an SSO/OAuth registration by checking the request path
-          // OAuth/SSO registrations typically come through callback endpoints
-          const isSsoRegistration =
-            context?.path?.includes("/callback/") ||
-            context?.path?.includes("/oauth/") ||
-            context?.path?.includes("/oidc/");
-
-          if (isSsoRegistration) {
-            if (isSsoSignupDisabled) {
-              throw new Error(
-                "New user registration via SSO/OAuth is currently disabled.",
-              );
-            }
-          } else {
-            if (isSignupDisabled) {
-              throw new Error("New user registration is currently disabled.");
-            }
-          }
+          // Registration controls, plus the one exception: bootstrap creating its own user
+          // while registration is closed (lib/signup-gate.ts).
+          checkSignupAllowed({
+            email: (user as { email?: string }).email,
+            path: context?.path,
+            signupDisabled: await configService.isSignupDisabled(),
+            ssoSignupDisabled: await configService.isSsoSignupDisabled(),
+          });
 
           return { data: user };
         },
