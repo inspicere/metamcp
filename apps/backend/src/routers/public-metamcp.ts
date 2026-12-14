@@ -4,6 +4,7 @@ import express from "express";
 import logger from "@/utils/logger";
 
 import { endpointsRepository } from "../db/repositories/endpoints.repo";
+import { publicOpenApiEnabled } from "../lib/public-openapi";
 import { openApiRouter } from "./public-metamcp/openapi";
 import sseRouter from "./public-metamcp/sse";
 import streamableHttpRouter from "./public-metamcp/streamable-http";
@@ -40,8 +41,15 @@ publicEndpointsRouter.use(streamableHttpRouter);
 // Use SSE router for /sse and /message routes
 publicEndpointsRouter.use(sseRouter);
 
-// Use OpenAPI router for /api and /openapi.json routes
-publicEndpointsRouter.use(openApiRouter);
+// Use OpenAPI router for /api and /openapi.json routes, unless switched off
+// (PUBLIC_OPENAPI_ENABLED=false, lib/public-openapi.ts).
+if (publicOpenApiEnabled()) {
+  publicEndpointsRouter.use(openApiRouter);
+} else {
+  logger.info(
+    "Public OpenAPI routes are disabled (PUBLIC_OPENAPI_ENABLED=false)",
+  );
+}
 
 // Health check endpoint
 publicEndpointsRouter.get("/health", (req, res) => {
