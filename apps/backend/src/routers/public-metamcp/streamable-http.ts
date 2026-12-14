@@ -11,9 +11,14 @@ import { lookupEndpoint } from "@/middleware/lookup-endpoint-middleware";
 import { rateLimitMiddleware } from "@/middleware/rate-limit.middleware";
 import logger from "@/utils/logger";
 
+import { isApiKeyActive } from "../../lib/api-key-status";
 import { metaMcpServerPool } from "../../lib/metamcp/metamcp-server-pool";
 import { SessionLifetimeManagerImpl } from "../../lib/session-lifetime-manager";
-import { SessionOwners, sessionPrincipal } from "../../lib/session-owner";
+import {
+  SessionOwners,
+  sessionPrincipalOrNull,
+  startRevokedKeySweep,
+} from "../../lib/session-owner";
 
 const streamableHttpRouter = express.Router();
 
@@ -35,7 +40,8 @@ const ownedTransport = (
   if (!sessionId) return undefined;
   const transport = sessionManager.getSession(sessionId);
   if (!transport) return undefined;
-  const principal = sessionPrincipal(req as ApiKeyAuthenticatedRequest);
+  const principal = sessionPrincipalOrNull(req as ApiKeyAuthenticatedRequest);
+  if (principal === null) return undefined;
   return sessionOwners.owns(sessionId, principal) ? transport : undefined;
 };
 
@@ -134,9 +140,13 @@ streamableHttpRouter.post(
           `New public endpoint StreamableHttp connection request for ${endpointName} -> namespace ${namespaceUuid}`,
         );
 
-        // Who is creating the session; fails before anything is created if the auth
-        // middleware left the caller's identity out.
-        const principal = sessionPrincipal(authReq);
+        // Who is creating the session. If the auth middleware left the caller's identity out,
+        // refuse with 401 before anything is created.
+        const principal = sessionPrincipalOrNull(authReq);
+        if (principal === null) {
+          res.status(401).json({ error: "Unauthorized" });
+          return;
+        }
 
         // Generate session ID upfront
         const newSessionId = randomUUID();
@@ -181,7 +191,11 @@ streamableHttpRouter.post(
 
         // Store transport reference, and its owner
         sessionManager.addSession(newSessionId, transport);
-        sessionOwners.set(newSessionId, principal);
+        sessionOwners.set(
+          newSessionId,
+          principal,
+          authReq.authMethod === "api_key" ? authReq.apiKeyUuid : undefined,
+        );
 
         logger.info(
           `Public Endpoint Client <-> Proxy sessionId: ${newSessionId} for endpoint ${endpointName} -> namespace ${namespaceUuid}`,
@@ -321,4 +335,10 @@ sessionManager.startCleanupTimer(async (sessionId, transport) => {
   await cleanupSession(sessionId, transport);
 });
 
+// A revoked key's open sessions end within one sweep (lib/session-owner.ts).
+startRevokedKeySweep(sessionOwners, isApiKeyActive, (sessionId) =>
+  cleanupSession(sessionId),
+);
+
+export { sessionOwners as streamableHttpSessionOwners };
 export default streamableHttpRouter;

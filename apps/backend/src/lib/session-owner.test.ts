@@ -1,6 +1,12 @@
 import { describe, expect, it } from "vitest";
 
-import { SessionOwners, sessionPrincipal } from "./session-owner";
+import {
+  endSessionsOfRevokedKeys,
+  revokedKeySweepMs,
+  SessionOwners,
+  sessionPrincipal,
+  sessionPrincipalOrNull,
+} from "./session-owner";
 
 describe("sessionPrincipal", () => {
   it("names an API-key caller by endpoint and key uuid", () => {
@@ -74,5 +80,94 @@ describe("SessionOwners", () => {
     owners.set("s1", "e|api_key:a");
     owners.delete("s1");
     expect(owners.owns("s1", "e|api_key:a")).toBe(false);
+  });
+});
+
+describe("sessionPrincipalOrNull (Kimi P2-5)", () => {
+  it("is null, not a throw, when the middleware left the identifier out", () => {
+    expect(
+      sessionPrincipalOrNull({ endpointName: "n", authMethod: "api_key" }),
+    ).toBeNull();
+    expect(
+      sessionPrincipalOrNull({ endpointName: "n", authMethod: "oauth" }),
+    ).toBeNull();
+    expect(
+      sessionPrincipalOrNull({
+        endpointName: "n",
+        authMethod: "api_key",
+        apiKeyUuid: "u",
+      }),
+    ).toBe("n|api_key:u");
+  });
+});
+
+describe("revoked keys end their sessions (fix wave 1, L4)", () => {
+  const setup = () => {
+    const owners = new SessionOwners();
+    owners.set("s1", "n|api_key:k1", "k1");
+    owners.set("s2", "n|api_key:k1", "k1");
+    owners.set("s3", "n|api_key:k2", "k2");
+    owners.set("s4", "n|oauth:u1");
+    return owners;
+  };
+
+  it("groups sessions by the key that made them, and forgets them on delete", () => {
+    const owners = setup();
+    expect(Object.fromEntries(owners.byApiKey())).toEqual({
+      k1: ["s1", "s2"],
+      k2: ["s3"],
+    });
+    owners.delete("s3");
+    expect(owners.byApiKey().has("k2")).toBe(false);
+  });
+
+  it("ends every session of an inactive key and nothing else", async () => {
+    const owners = setup();
+    const ended: string[] = [];
+    const out = await endSessionsOfRevokedKeys(
+      owners,
+      async (uuid) => uuid !== "k1",
+      async (sid) => {
+        ended.push(sid);
+      },
+    );
+    expect(out.sort()).toEqual(["s1", "s2"]);
+    expect(ended.sort()).toEqual(["s1", "s2"]);
+    expect(owners.owns("s1", "n|api_key:k1")).toBe(false);
+    expect(owners.owns("s3", "n|api_key:k2")).toBe(true);
+    expect(owners.owns("s4", "n|oauth:u1")).toBe(true);
+  });
+
+  it("leaves a key's sessions alone when its status cannot be read", async () => {
+    const owners = setup();
+    const out = await endSessionsOfRevokedKeys(
+      owners,
+      async () => {
+        throw new Error("db down");
+      },
+      async () => {},
+    );
+    expect(out).toEqual([]);
+    expect(owners.owns("s1", "n|api_key:k1")).toBe(true);
+  });
+
+  it("forgets a revoked session even if its cleanup throws", async () => {
+    const owners = setup();
+    const out = await endSessionsOfRevokedKeys(
+      owners,
+      async (uuid) => uuid !== "k2",
+      async () => {
+        throw new Error("close failed");
+      },
+    );
+    expect(out).toEqual(["s3"]);
+    expect(owners.owns("s3", "n|api_key:k2")).toBe(false);
+  });
+
+  it("sweeps every 30 s by default, REVOKED_KEY_SWEEP_MS when set and sane", () => {
+    expect(revokedKeySweepMs({})).toBe(30_000);
+    expect(revokedKeySweepMs({ REVOKED_KEY_SWEEP_MS: "5000" })).toBe(5000);
+    expect(revokedKeySweepMs({ REVOKED_KEY_SWEEP_MS: "10" })).toBe(30_000);
+    expect(revokedKeySweepMs({ REVOKED_KEY_SWEEP_MS: "x" })).toBe(30_000);
   });
 });

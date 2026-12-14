@@ -42,11 +42,35 @@ export function sessionPrincipal(caller: SessionCaller): string {
   }
 }
 
+/**
+ * sessionPrincipal, or null when the auth middleware left the caller's identifier out. The routes
+ * answer null with 401 (a new session) or 404 (an existing one), never a 500.
+ */
+export function sessionPrincipalOrNull(caller: SessionCaller): string | null {
+  try {
+    return sessionPrincipal(caller);
+  } catch {
+    return null;
+  }
+}
+
 export class SessionOwners {
   private owners = new Map<string, string>();
+  // The API key uuid a session was created with, for sessions created with a key.
+  private keys = new Map<string, string>();
 
-  set(sessionId: string, principal: string): void {
+  set(sessionId: string, principal: string, apiKeyUuid?: string): void {
     this.owners.set(sessionId, principal);
+    if (apiKeyUuid) this.keys.set(sessionId, apiKeyUuid);
+  }
+
+  /** Session IDs grouped by the API key uuid that created them. */
+  byApiKey(): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    for (const [sid, uuid] of this.keys) {
+      out.set(uuid, [...(out.get(uuid) ?? []), sid]);
+    }
+    return out;
   }
 
   /** True only when the session has a recorded owner and it is `principal`. */
@@ -57,5 +81,63 @@ export class SessionOwners {
 
   delete(sessionId: string): void {
     this.owners.delete(sessionId);
+    this.keys.delete(sessionId);
   }
+}
+
+// ── Revoked keys end their sessions ─────────────────────────────────────────────
+// Every request is authenticated, so a deleted or deactivated key cannot send anything new. But
+// a stream it opened earlier (the SSE GET, the streamable-HTTP GET) stays open and keeps
+// delivering what the server sends. This sweep ends every session whose key is no longer active.
+
+/**
+ * Ends each session whose creating API key `isKeyActive` reports inactive or gone, and returns
+ * their IDs. A key whose status cannot be read is left alone until the next sweep.
+ */
+export async function endSessionsOfRevokedKeys(
+  owners: SessionOwners,
+  isKeyActive: (uuid: string) => Promise<boolean>,
+  end: (sessionId: string) => Promise<void>,
+): Promise<string[]> {
+  const ended: string[] = [];
+  for (const [uuid, sessionIds] of owners.byApiKey()) {
+    let active: boolean;
+    try {
+      active = await isKeyActive(uuid);
+    } catch {
+      continue;
+    }
+    if (active) continue;
+    for (const sid of sessionIds) {
+      try {
+        await end(sid);
+      } catch {
+        // cleanup logs its own failure and still forgets the session
+      }
+      owners.delete(sid);
+      ended.push(sid);
+    }
+  }
+  return ended;
+}
+
+/** How often the sweep runs: REVOKED_KEY_SWEEP_MS, default 30 s, never under 1 s. */
+export function revokedKeySweepMs(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const n = Number.parseInt(env.REVOKED_KEY_SWEEP_MS ?? "", 10);
+  return Number.isFinite(n) && n >= 1000 ? n : 30_000;
+}
+
+export function startRevokedKeySweep(
+  owners: SessionOwners,
+  isKeyActive: (uuid: string) => Promise<boolean>,
+  end: (sessionId: string) => Promise<void>,
+  intervalMs: number = revokedKeySweepMs(),
+): NodeJS.Timeout {
+  const timer = setInterval(() => {
+    void endSessionsOfRevokedKeys(owners, isKeyActive, end);
+  }, intervalMs);
+  timer.unref?.();
+  return timer;
 }
