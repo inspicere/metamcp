@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 
 import {
   endSessionsOfRevokedKeys,
-  evictOldestSessionsOfKey,
   maxSessionsPerApiKeyFromEnv,
   revokedKeySweepMs,
   SessionOwners,
@@ -188,45 +187,63 @@ describe("per-key session cap", () => {
     );
   });
 
-  it("ends the key's oldest sessions so the new one fits, and no other key's", async () => {
+  it("forgets the key's oldest sessions so the new one fits, and no other key's", () => {
     const owners = new SessionOwners();
     owners.set("a1", "e|api_key:a", "a");
     owners.set("b1", "e|api_key:b", "b");
     owners.set("a2", "e|api_key:a", "a");
     owners.set("a3", "e|api_key:a", "a");
-    const ended: string[] = [];
-    const evicted = await evictOldestSessionsOfKey(
-      owners,
-      "a",
-      2,
-      async (s) => {
-        ended.push(s);
-      },
-    );
-    expect(evicted).toEqual(["a1", "a2"]);
-    expect(ended).toEqual(["a1", "a2"]);
+    const { evict } = owners.reserve("a", 2);
+    expect(evict).toEqual(["a1", "a2"]);
     expect(owners.byApiKey().get("a")).toEqual(["a3"]);
     expect(owners.byApiKey().get("b")).toEqual(["b1"]);
   });
 
-  it("does nothing below the cap or with no limit", async () => {
+  it("counts places still being created, so a burst cannot pass the cap", () => {
+    const owners = new SessionOwners();
+    const taken = Array.from({ length: 5 }, () => owners.reserve("a", 3));
+    // Only the three newest places survive; the two oldest were cancelled.
+    expect(taken.map((t) => t.reservation.cancelled)).toEqual([
+      true,
+      true,
+      false,
+      false,
+      false,
+    ]);
+    const recorded = taken.map((t, i) =>
+      owners.commit(t.reservation, `s${i}`, "e|api_key:a"),
+    );
+    expect(recorded).toEqual([false, false, true, true, true]);
+    expect(owners.byApiKey().get("a")).toEqual(["s2", "s3", "s4"]);
+  });
+
+  it("gives a place back when its session is never created", () => {
+    const owners = new SessionOwners();
+    const first = owners.reserve("a", 1);
+    owners.release(first.reservation);
+    const second = owners.reserve("a", 1);
+    expect(first.reservation.cancelled).toBe(false);
+    expect(second.evict).toEqual([]);
+    expect(owners.commit(second.reservation, "s1", "e|api_key:a")).toBe(true);
+  });
+
+  it("does nothing below the cap or with no limit", () => {
     const owners = new SessionOwners();
     owners.set("a1", "e|api_key:a", "a");
-    const end = async () => {
-      throw new Error("must not be called");
-    };
-    expect(await evictOldestSessionsOfKey(owners, "a", 2, end)).toEqual([]);
-    expect(await evictOldestSessionsOfKey(owners, "a", 0, end)).toEqual([]);
+    expect(owners.reserve("a", 3).evict).toEqual([]);
+    for (let i = 0; i < 5; i++) {
+      const { reservation, evict } = owners.reserve("a", 0);
+      expect(evict).toEqual([]);
+      expect(reservation.cancelled).toBe(false);
+    }
     expect(owners.byApiKey().get("a")).toEqual(["a1"]);
   });
 
-  it("forgets an evicted session even if ending it fails", async () => {
+  it("records the key uuid on commit, so the revoked-key sweep sees the session", () => {
     const owners = new SessionOwners();
-    owners.set("a1", "e|api_key:a", "a");
-    const evicted = await evictOldestSessionsOfKey(owners, "a", 1, async () => {
-      throw new Error("fixture cleanup failure");
-    });
-    expect(evicted).toEqual(["a1"]);
-    expect(owners.byApiKey().has("a")).toBe(false);
+    const { reservation } = owners.reserve("a", 0);
+    expect(owners.commit(reservation, "s1", "e|api_key:a")).toBe(true);
+    expect(owners.owns("s1", "e|api_key:a")).toBe(true);
+    expect(owners.byApiKey().get("a")).toEqual(["s1"]);
   });
 });

@@ -54,10 +54,80 @@ export function sessionPrincipalOrNull(caller: SessionCaller): string | null {
   }
 }
 
+/**
+ * A place for one new session of an API key, taken synchronously before the session is built
+ * so that concurrent requests from the key are counted at once. `cancelled` is set when a
+ * newer request of the same key needs the place first.
+ */
+export interface SessionReservation {
+  readonly apiKeyUuid: string;
+  cancelled: boolean;
+}
+
 export class SessionOwners {
   private owners = new Map<string, string>();
   // The API key uuid a session was created with, for sessions created with a key.
   private keys = new Map<string, string>();
+  // Places taken by sessions of a key that are still being created, oldest first.
+  private pending = new Set<SessionReservation>();
+
+  /**
+   * Takes a place for a new session of `apiKeyUuid` under a cap of `limit` sessions (0 = no
+   * limit). Synchronous, so a burst of concurrent requests cannot all see room. When the key's
+   * recorded sessions plus places already taken reach the limit, the oldest recorded sessions
+   * are forgotten here (their IDs are returned for the caller to end) and, if that is not
+   * enough, the oldest places still being created are cancelled. The newest request always
+   * gets its place, so a key only ever displaces its own sessions.
+   */
+  reserve(
+    apiKeyUuid: string,
+    limit: number,
+  ): { reservation: SessionReservation; evict: string[] } {
+    const reservation: SessionReservation = { apiKeyUuid, cancelled: false };
+    const evict: string[] = [];
+    if (limit > 0) {
+      const recorded = this.byApiKey().get(apiKeyUuid) ?? [];
+      const waiting = [...this.pending].filter(
+        (r) => r.apiKeyUuid === apiKeyUuid,
+      );
+      let excess = recorded.length + waiting.length + 1 - limit;
+      for (const sid of recorded) {
+        if (excess <= 0) break;
+        this.delete(sid);
+        evict.push(sid);
+        excess--;
+      }
+      for (const r of waiting) {
+        if (excess <= 0) break;
+        r.cancelled = true;
+        this.pending.delete(r);
+        excess--;
+      }
+    }
+    this.pending.add(reservation);
+    return { reservation, evict };
+  }
+
+  /**
+   * Records the session for the place taken with `reserve`. Returns false, recording nothing,
+   * when a newer request of the same key cancelled the place; the caller then ends the session
+   * it built.
+   */
+  commit(
+    reservation: SessionReservation,
+    sessionId: string,
+    principal: string,
+  ): boolean {
+    this.pending.delete(reservation);
+    if (reservation.cancelled) return false;
+    this.set(sessionId, principal, reservation.apiKeyUuid);
+    return true;
+  }
+
+  /** Gives back a place whose session was never created (an error on the way). */
+  release(reservation: SessionReservation): void {
+    this.pending.delete(reservation);
+  }
 
   set(sessionId: string, principal: string, apiKeyUuid?: string): void {
     this.owners.set(sessionId, principal);
@@ -147,8 +217,8 @@ export function startRevokedKeySweep(
 // connection per server, which the pool caps per server. Without a per-key limit, one key (by
 // design, or a client that exits without DELETE) can hold enough sessions to fill every
 // server's cap for everyone else. With MAX_SESSIONS_PER_API_KEY set, a key opening a session
-// at its limit ends its own oldest sessions first, so the only sessions displaced are its own
-// and a person's forgotten sessions never lock them out.
+// at its limit ends its own oldest sessions first (SessionOwners.reserve), so the only sessions
+// displaced are its own and a person's forgotten sessions never lock them out.
 
 /** MAX_SESSIONS_PER_API_KEY: a positive integer, or no limit (0) when unset, 0 or invalid. */
 export function maxSessionsPerApiKeyFromEnv(
@@ -156,31 +226,4 @@ export function maxSessionsPerApiKeyFromEnv(
 ): number {
   const n = Number.parseInt(env.MAX_SESSIONS_PER_API_KEY ?? "", 10);
   return Number.isFinite(n) && n > 0 ? n : 0;
-}
-
-/**
- * Before `apiKeyUuid` opens one more session, ends its oldest sessions until it holds fewer
- * than `limit`, through `end` (the same cleanup the revoked-key sweep uses), and returns their
- * IDs. A limit of 0 means no limit. Sessions are ordered by when they were recorded.
- */
-export async function evictOldestSessionsOfKey(
-  owners: SessionOwners,
-  apiKeyUuid: string,
-  limit: number,
-  end: (sessionId: string) => Promise<void>,
-): Promise<string[]> {
-  if (limit <= 0) return [];
-  const sessionIds = owners.byApiKey().get(apiKeyUuid) ?? [];
-  const excess = sessionIds.length - (limit - 1);
-  const evicted: string[] = [];
-  for (const sid of sessionIds.slice(0, Math.max(0, excess))) {
-    try {
-      await end(sid);
-    } catch {
-      // cleanup logs its own failure and still forgets the session
-    }
-    owners.delete(sid);
-    evicted.push(sid);
-  }
-  return evicted;
 }

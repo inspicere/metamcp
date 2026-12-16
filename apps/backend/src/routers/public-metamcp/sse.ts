@@ -17,10 +17,10 @@ import { MetaMCPHandlerContext } from "../../lib/metamcp/metamcp-middleware/func
 import { metaMcpServerPool } from "../../lib/metamcp/metamcp-server-pool";
 import { SessionLifetimeManagerImpl } from "../../lib/session-lifetime-manager";
 import {
-  evictOldestSessionsOfKey,
   maxSessionsPerApiKeyFromEnv,
   SessionOwners,
   sessionPrincipalOrNull,
+  SessionReservation,
   startRevokedKeySweep,
 } from "../../lib/session-owner";
 
@@ -89,6 +89,9 @@ sseRouter.get(
   async (req, res) => {
     const authReq = req as ApiKeyAuthenticatedRequest;
     const { namespaceUuid, endpointName } = authReq;
+    // The place this request holds under MAX_SESSIONS_PER_API_KEY, until it records its stream
+    // or fails.
+    let reservation: SessionReservation | undefined;
 
     try {
       logger.info(
@@ -103,20 +106,21 @@ sseRouter.get(
         return;
       }
 
-      // MAX_SESSIONS_PER_API_KEY: a key at its limit ends its own oldest sessions first
-      // (lib/session-owner.ts). API-key sessions only; OAuth and unauthenticated ones are not
-      // counted.
+      // MAX_SESSIONS_PER_API_KEY: take this key's place synchronously, before the first await,
+      // so a burst of concurrent requests from one key cannot all see room. A key at its limit
+      // ends its own oldest sessions (lib/session-owner.ts). Only API-key sessions are counted;
+      // OAuth and unauthenticated ones are not.
       if (authReq.authMethod === "api_key" && authReq.apiKeyUuid) {
-        const evicted = await evictOldestSessionsOfKey(
-          sessionOwners,
+        const { reservation: taken, evict } = sessionOwners.reserve(
           authReq.apiKeyUuid,
           maxSessionsPerApiKeyFromEnv(),
-          (sessionId) => cleanupSession(sessionId),
         );
-        if (evicted.length > 0) {
+        reservation = taken;
+        if (evict.length > 0) {
           logger.info(
-            `Ended ${evicted.length} oldest session(s) of API key ${authReq.apiKeyUuid} at MAX_SESSIONS_PER_API_KEY`,
+            `Ending ${evict.length} oldest session(s) of API key ${authReq.apiKeyUuid} at MAX_SESSIONS_PER_API_KEY`,
           );
+          await Promise.allSettled(evict.map((sid) => cleanupSession(sid)));
         }
       }
 
@@ -153,12 +157,21 @@ sseRouter.get(
         `Using MetaMCP server instance for public endpoint session ${sessionId}`,
       );
 
+      // Record the owner. If a newer stream of the same key took this place while it was being
+      // set up, close this one.
+      if (reservation) {
+        if (!sessionOwners.commit(reservation, sessionId, principal)) {
+          logger.info(
+            `SSE session ${sessionId} superseded by a newer session of the same API key (MAX_SESSIONS_PER_API_KEY)`,
+          );
+          await cleanupSession(sessionId, webAppTransport).catch(() => {});
+          return;
+        }
+      } else {
+        sessionOwners.set(sessionId, principal);
+      }
+
       sessionManager.addSession(sessionId, webAppTransport);
-      sessionOwners.set(
-        sessionId,
-        principal,
-        authReq.authMethod === "api_key" ? authReq.apiKeyUuid : undefined,
-      );
 
       // Handle cleanup when connection closes
       res.on("close", async () => {
@@ -170,6 +183,7 @@ sseRouter.get(
 
       await mcpServerInstance.server.connect(webAppTransport);
     } catch (error) {
+      if (reservation) sessionOwners.release(reservation);
       logger.error("Error in public endpoint /sse route:", error);
       res.status(500).json(error);
     }

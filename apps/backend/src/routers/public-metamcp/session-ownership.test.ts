@@ -49,6 +49,8 @@ const KEYS: Record<string, string> = {
   "TESTONLY-key-d": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
   "TESTONLY-key-e": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
   "TESTONLY-key-f": "ffffffff-ffff-4fff-8fff-ffffffffffff",
+  "TESTONLY-key-g": "11111111-2222-4333-8444-555555555555",
+  "TESTONLY-key-h": "66666666-7777-4888-8999-aaaaaaaaaaaa",
   "TESTONLY-no-uuid": "",
 };
 
@@ -89,14 +91,21 @@ vi.mock("@/middleware/rate-limit.middleware", () => ({
 
 // Every streamable-HTTP transport the fake creates, by session ID, and every pool session the
 // routers release.
-const { httpTransports, poolCleanups } = vi.hoisted(() => ({
+// getServerDelay stands in for the DB I/O getServer does, so concurrent requests interleave.
+const { httpTransports, poolCleanups, getServerDelay } = vi.hoisted(() => ({
   httpTransports: new Map<string, { closed: boolean }>(),
   poolCleanups: [] as string[],
+  getServerDelay: { ms: 0 },
 }));
 
 vi.mock("../../lib/metamcp/metamcp-server-pool", () => ({
   metaMcpServerPool: {
-    getServer: async () => ({ server: { connect: async () => {} } }),
+    getServer: async () => {
+      if (getServerDelay.ms > 0) {
+        await new Promise((r) => setTimeout(r, getServerDelay.ms));
+      }
+      return { server: { connect: async () => {} } };
+    },
     cleanupSession: async (sessionId: string) => {
       poolCleanups.push(sessionId);
     },
@@ -386,6 +395,61 @@ describe("MAX_SESSIONS_PER_API_KEY", () => {
 
   afterEach(() => {
     delete process.env.MAX_SESSIONS_PER_API_KEY;
+    getServerDelay.ms = 0;
+  });
+
+  it("holds a key to the cap when it opens many streamable-HTTP sessions at once", async () => {
+    const G = "TESTONLY-key-g";
+    process.env.MAX_SESSIONS_PER_API_KEY = "3";
+    getServerDelay.ms = 30;
+    const { streamableHttpSessionOwners } = await import("./streamable-http");
+
+    const responses = await Promise.all(
+      Array.from({ length: 8 }, () => mcp("POST", G)),
+    );
+    getServerDelay.ms = 0;
+    const ids = responses
+      .map((r) => r.headers.get("mcp-session-id"))
+      .filter((id): id is string => !!id);
+
+    // No more than three of G's sessions are recorded, open, or usable.
+    expect(
+      streamableHttpSessionOwners.byApiKey().get(KEYS[G])?.length ?? 0,
+    ).toBeLessThanOrEqual(3);
+    const open = ids.filter((id) => httpTransports.get(id)?.closed === false);
+    expect(open.length).toBeLessThanOrEqual(3);
+    let usable = 0;
+    for (const id of ids) {
+      if ((await mcp("POST", G, id)).status === 200) usable++;
+    }
+    expect(usable).toBeLessThanOrEqual(3);
+    expect(usable).toBeGreaterThan(0);
+  });
+
+  it("holds a key to the cap when it opens many SSE streams at once", async () => {
+    const H = "TESTONLY-key-h";
+    process.env.MAX_SESSIONS_PER_API_KEY = "2";
+    getServerDelay.ms = 30;
+    const { sseSessionOwners } = await import("./sse");
+    const ctrls: AbortController[] = [];
+    await Promise.all(
+      Array.from({ length: 6 }, async () => {
+        const ctrl = new AbortController();
+        ctrls.push(ctrl);
+        const res = await fetch(`${base}/example/sse`, {
+          headers: { "x-api-key": H },
+          signal: ctrl.signal,
+        });
+        await res.body?.getReader().read();
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    getServerDelay.ms = 0;
+
+    expect(
+      sseSessionOwners.byApiKey().get(KEYS[H])?.length ?? 0,
+    ).toBeLessThanOrEqual(2);
+    for (const c of ctrls) c.abort();
   });
 
   it("a key at the cap that opens a new session ends its own oldest one, and nobody else's", async () => {

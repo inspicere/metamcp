@@ -18,10 +18,10 @@ import { MetaMCPHandlerContext } from "../../lib/metamcp/metamcp-middleware/func
 import { metaMcpServerPool } from "../../lib/metamcp/metamcp-server-pool";
 import { SessionLifetimeManagerImpl } from "../../lib/session-lifetime-manager";
 import {
-  evictOldestSessionsOfKey,
   maxSessionsPerApiKeyFromEnv,
   SessionOwners,
   sessionPrincipalOrNull,
+  SessionReservation,
   startRevokedKeySweep,
 } from "../../lib/session-owner";
 
@@ -189,6 +189,9 @@ streamableHttpRouter.post(
     });
 
     if (!sessionId) {
+      // The place this request holds under MAX_SESSIONS_PER_API_KEY, until it records its session
+      // or fails.
+      let reservation: SessionReservation | undefined;
       try {
         logger.info(
           `New public endpoint StreamableHttp connection request for ${endpointName} -> namespace ${namespaceUuid}`,
@@ -202,20 +205,21 @@ streamableHttpRouter.post(
           return;
         }
 
-        // MAX_SESSIONS_PER_API_KEY: a key at its limit ends its own oldest sessions first
-        // (lib/session-owner.ts). API-key sessions only; OAuth and unauthenticated ones are not
-        // counted.
+        // MAX_SESSIONS_PER_API_KEY: take this key's place synchronously, before the first await,
+        // so a burst of concurrent requests from one key cannot all see room. A key at its limit
+        // ends its own oldest sessions (lib/session-owner.ts). Only API-key sessions are counted;
+        // OAuth and unauthenticated ones are not.
         if (authReq.authMethod === "api_key" && authReq.apiKeyUuid) {
-          const evicted = await evictOldestSessionsOfKey(
-            sessionOwners,
+          const { reservation: taken, evict } = sessionOwners.reserve(
             authReq.apiKeyUuid,
             maxSessionsPerApiKeyFromEnv(),
-            (sessionId) => cleanupSession(sessionId),
           );
-          if (evicted.length > 0) {
+          reservation = taken;
+          if (evict.length > 0) {
             logger.info(
-              `Ended ${evicted.length} oldest session(s) of API key ${authReq.apiKeyUuid} at MAX_SESSIONS_PER_API_KEY`,
+              `Ending ${evict.length} oldest session(s) of API key ${authReq.apiKeyUuid} at MAX_SESSIONS_PER_API_KEY`,
             );
+            await Promise.allSettled(evict.map((sid) => cleanupSession(sid)));
           }
         }
 
@@ -273,13 +277,27 @@ streamableHttpRouter.post(
           `Session ${newSessionId} will be cleaned up when DELETE request is received`,
         );
 
-        // Store transport reference, and its owner
+        // Record the owner. If a newer session of the same key took this place while it was
+        // being built, end what was built and say so.
+        if (reservation) {
+          if (!sessionOwners.commit(reservation, newSessionId, principal)) {
+            logger.info(
+              `Session ${newSessionId} superseded by a newer session of the same API key (MAX_SESSIONS_PER_API_KEY)`,
+            );
+            await cleanupSession(newSessionId, transport).catch(() => {});
+            res.status(409).json({
+              error: "Session superseded",
+              message:
+                "A newer session of this API key took its place (MAX_SESSIONS_PER_API_KEY)",
+            });
+            return;
+          }
+        } else {
+          sessionOwners.set(newSessionId, principal);
+        }
+
+        // Store transport reference
         sessionManager.addSession(newSessionId, transport);
-        sessionOwners.set(
-          newSessionId,
-          principal,
-          authReq.authMethod === "api_key" ? authReq.apiKeyUuid : undefined,
-        );
 
         logger.info(
           `Public Endpoint Client <-> Proxy sessionId: ${newSessionId} for endpoint ${endpointName} -> namespace ${namespaceUuid}`,
@@ -298,6 +316,7 @@ streamableHttpRouter.post(
         res.type("application/json");
         await transport.handleRequest(req, res);
       } catch (error) {
+        if (reservation) sessionOwners.release(reservation);
         logger.error("Error in public endpoint /mcp POST route:", error);
 
         // Provide more detailed error information
