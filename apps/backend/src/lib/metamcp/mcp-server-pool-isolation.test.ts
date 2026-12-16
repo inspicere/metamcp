@@ -196,3 +196,80 @@ describe("MAX_CONNECTIONS_PER_SERVER", () => {
     }
   });
 });
+
+describe("McpServerPool does not bring an ended session back", () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+    connect.mockReset();
+    connect.mockImplementation(async () => makeFakeClient());
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+
+  type PoolInternals = {
+    activeSessions: Record<string, Record<string, unknown>>;
+  };
+
+  it("closes a connection that finishes after its session was cleaned up, instead of registering it", async () => {
+    const pool = new PoolConstructor(1, 100, 5);
+    const internals = pool as unknown as PoolInternals;
+    let finish!: (c: FakeClient) => void;
+    connect.mockImplementationOnce(
+      () => new Promise<FakeClient>((resolve) => (finish = resolve)),
+    );
+
+    // tools/list for the session is waiting on its backend connection...
+    const pending = pool.getSession("s1", "server", params());
+    await settle();
+    // ...when the session is deleted.
+    await pool.cleanupSession("s1");
+    const late = makeFakeClient();
+    finish(late);
+
+    expect(await pending).toBeUndefined();
+    expect(late.cleanup).toHaveBeenCalledTimes(1);
+    expect(internals.activeSessions.s1).toBeUndefined();
+  });
+
+  it("refuses getSession for a session that has ended, without connecting", async () => {
+    const pool = new PoolConstructor(1, 100, 5);
+    const internals = pool as unknown as PoolInternals;
+    await pool.endSession("s1");
+    connect.mockClear();
+
+    expect(await pool.getSession("s1", "server", params())).toBeUndefined();
+    expect(connect).not.toHaveBeenCalled();
+    expect(internals.activeSessions.s1).toBeUndefined();
+  });
+
+  it("ends a session's connections and refuses it afterwards", async () => {
+    const pool = new PoolConstructor(1, 100, 5);
+    const a = (await pool.getSession(
+      "s1",
+      "server",
+      params(),
+    )) as unknown as FakeClient;
+    await pool.endSession("s1");
+    expect(a.cleanup).toHaveBeenCalledTimes(1);
+    expect(await pool.getSession("s1", "server", params())).toBeUndefined();
+  });
+
+  it("still lets a plainly cleaned-up session reconnect (SESSION_LIFETIME expiry, OpenAPI)", async () => {
+    const pool = new PoolConstructor(1, 100, 5);
+    await pool.getSession("openapi_ns", "server", params());
+    await pool.cleanupSession("openapi_ns");
+    expect(
+      await pool.getSession("openapi_ns", "server", params()),
+    ).toBeDefined();
+  });
+
+  it("forgets ended sessions after a while", async () => {
+    const pool = new PoolConstructor(1, 100, 5);
+    await pool.endSession("s1");
+    vi.setSystemTime(Date.now() + 2 * 60 * 60 * 1000);
+    expect(await pool.getSession("s1", "server", params())).toBeDefined();
+  });
+});

@@ -104,9 +104,19 @@ vi.mock("../../lib/metamcp/metamcp-server-pool", () => ({
       if (getServerDelay.ms > 0) {
         await new Promise((r) => setTimeout(r, getServerDelay.ms));
       }
-      return { server: { connect: async () => {} } };
+      // As the SDK's Server.connect: it starts the transport.
+      return {
+        server: {
+          connect: async (t: { start?: () => Promise<void> }) => {
+            await t.start?.();
+          },
+        },
+      };
     },
     cleanupSession: async (sessionId: string) => {
+      poolCleanups.push(sessionId);
+    },
+    endSession: async (sessionId: string) => {
       poolCleanups.push(sessionId);
     },
   },
@@ -162,10 +172,16 @@ vi.mock("@modelcontextprotocol/sdk/server/sse.js", () => ({
   SSEServerTransport: class {
     sessionId = randomUUID();
     private res?: express.Response;
+    private pendingRes?: express.Response;
+    // As the SDK's: the constructor writes nothing; start(), called by server.connect(),
+    // sends the headers and the endpoint event.
     constructor(_path: string, res: express.Response) {
-      this.res = res;
-      res.writeHead(200, { "content-type": "text/event-stream" });
-      res.write(`data: ${this.sessionId}\n\n`);
+      this.pendingRes = res;
+    }
+    async start() {
+      this.res = this.pendingRes;
+      this.res?.writeHead(200, { "content-type": "text/event-stream" });
+      this.res?.write(`data: ${this.sessionId}\n\n`);
     }
     async handlePostMessage(_req: express.Request, res: express.Response) {
       res.status(202).end("Accepted");
@@ -432,17 +448,29 @@ describe("MAX_SESSIONS_PER_API_KEY", () => {
     getServerDelay.ms = 30;
     const { sseSessionOwners } = await import("./sse");
     const ctrls: AbortController[] = [];
-    await Promise.all(
+    // Every request gets an answer: a stream (200) or, for a request a newer one of the same
+    // key superseded before it was set up, 409. None is left hanging.
+    const statuses = await Promise.all(
       Array.from({ length: 6 }, async () => {
         const ctrl = new AbortController();
         ctrls.push(ctrl);
-        const res = await fetch(`${base}/example/sse`, {
-          headers: { "x-api-key": H },
-          signal: ctrl.signal,
-        });
-        await res.body?.getReader().read();
+        const timeout = setTimeout(() => ctrl.abort(), 2000);
+        try {
+          const res = await fetch(`${base}/example/sse`, {
+            headers: { "x-api-key": H },
+            signal: ctrl.signal,
+          });
+          await res.body?.getReader().read();
+          return res.status;
+        } catch {
+          return "no answer";
+        } finally {
+          clearTimeout(timeout);
+        }
       }),
     );
+    for (const status of statuses) expect([200, 409]).toContain(status);
+    expect(statuses.filter((st) => st === 409).length).toBeGreaterThan(0);
     await new Promise((r) => setTimeout(r, 100));
     getServerDelay.ms = 0;
 

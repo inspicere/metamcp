@@ -76,6 +76,15 @@ export class McpServerPool {
   // Maximum connections per individual server UUID (prevents per-server process explosion)
   private readonly maxConnectionsPerServer: number;
 
+  // Sessions that have ended for good (endSession), by when they ended. getSession refuses
+  // them, so a request still in flight for an ended session (tools/list awaits a database read
+  // before it reaches the pool) cannot recreate its entry and hold connections nobody owns.
+  // Session IDs are random and never reused, so the memory only has to outlast such requests:
+  // entries expire after ENDED_SESSION_TTL_MS, and at most MAX_ENDED_SESSIONS are kept.
+  private endedSessions = new Map<string, number>();
+  private static readonly ENDED_SESSION_TTL_MS = 60 * 60 * 1000;
+  private static readonly MAX_ENDED_SESSIONS = 10_000;
+
   private constructor(
     defaultIdleCount: number = 1,
     maxTotalConnections: number = parseInt(
@@ -162,6 +171,13 @@ export class McpServerPool {
     // Update server params cache
     this.serverParamsCache[serverUuid] = params;
 
+    if (this.hasEnded(sessionId)) {
+      logger.info(
+        `Not connecting ended session ${sessionId} to server ${serverUuid}`,
+      );
+      return undefined;
+    }
+
     // Check if we already have an active session for this sessionId and server
     if (this.activeSessions[sessionId]?.[serverUuid]) {
       // Touch timestamp on every access so SESSION_LIFETIME acts as idle timeout, not hard TTL
@@ -212,6 +228,21 @@ export class McpServerPool {
 
     const newClient = await this.createNewConnection(params, namespaceUuid);
     if (!newClient) {
+      return undefined;
+    }
+
+    // The session may have been cleaned up or ended while we were connecting. Close the new
+    // connection rather than register it under a session nobody holds any more.
+    if (!this.activeSessions[sessionId] || this.hasEnded(sessionId)) {
+      logger.info(
+        `Session ${sessionId} ended while connecting to server ${serverUuid}; closing the new connection`,
+      );
+      newClient.cleanup().catch((error) => {
+        logger.error(
+          `Error cleaning up connection for ended session ${sessionId}:`,
+          error,
+        );
+      });
       return undefined;
     }
 
@@ -469,6 +500,46 @@ export class McpServerPool {
     );
 
     await Promise.allSettled(promises);
+  }
+
+  /**
+   * Records that a session has ended for good, so getSession refuses it from now on. Takes
+   * effect at once, before any await, so callers mark the session before tearing it down.
+   */
+  markSessionEnded(sessionId: string): void {
+    const now = Date.now();
+    this.endedSessions.delete(sessionId);
+    this.endedSessions.set(sessionId, now);
+    // Map order is insertion order, so the oldest entries come first.
+    for (const [id, endedAt] of this.endedSessions) {
+      if (
+        now - endedAt <= McpServerPool.ENDED_SESSION_TTL_MS &&
+        this.endedSessions.size <= McpServerPool.MAX_ENDED_SESSIONS
+      ) {
+        break;
+      }
+      this.endedSessions.delete(id);
+    }
+  }
+
+  private hasEnded(sessionId: string): boolean {
+    const endedAt = this.endedSessions.get(sessionId);
+    if (endedAt === undefined) return false;
+    if (Date.now() - endedAt > McpServerPool.ENDED_SESSION_TTL_MS) {
+      this.endedSessions.delete(sessionId);
+      return false;
+    }
+    return true;
+  }
+
+  /**
+   * Ends a session for good: marks it ended, then cleans it up. Use this when the client's
+   * session is over (DELETE, eviction, revoked key, closed stream). Plain cleanupSession is for
+   * sessions that may be used again under the same ID (SESSION_LIFETIME expiry, OpenAPI).
+   */
+  async endSession(sessionId: string): Promise<void> {
+    this.markSessionEnded(sessionId);
+    await this.cleanupSession(sessionId);
   }
 
   /**

@@ -5,8 +5,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ApiKeyAuthenticatedRequest } from "@/middleware/api-key-oauth.middleware";
 
+const warn = vi.hoisted(() => vi.fn());
 vi.mock("@/utils/logger", () => ({
-  default: { info() {}, warn() {}, error() {}, debug() {} },
+  default: { info() {}, warn, error() {}, debug() {} },
 }));
 vi.mock("./resolve-auth-user", () => ({
   resolveAdminUserIdFromRequest: async () => "admin-user",
@@ -61,5 +62,24 @@ describe("METAMCP_ADMIN_TOOLS_DISABLED", () => {
       process.env.METAMCP_ADMIN_TOOLS_DISABLED = v;
       expect(await buildAdminToolsOptions(endpoint, req)).toBeDefined();
     }
+  });
+
+  it("warns once about an unrecognised value, which leaves the tools on", async () => {
+    warn.mockClear();
+    process.env.METAMCP_ADMIN_TOOLS_DISABLED = "ture";
+    expect(await buildAdminToolsOptions(endpoint, req)).toBeDefined();
+    await buildAdminToolsOptions(endpoint, req);
+    expect(warn).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not warn for recognised values or when unset", async () => {
+    warn.mockClear();
+    for (const v of ["true", "false", "0", "on"]) {
+      process.env.METAMCP_ADMIN_TOOLS_DISABLED = v;
+      await buildAdminToolsOptions(endpoint, req);
+    }
+    delete process.env.METAMCP_ADMIN_TOOLS_DISABLED;
+    await buildAdminToolsOptions(endpoint, req);
+    expect(warn).not.toHaveBeenCalled();
   });
 });

@@ -328,6 +328,20 @@ export class MetaMcpServerPool {
   }
 
   /**
+   * Ends a client session for good: its MCP server pool session is marked ended (under both
+   * this session ID and the server's internal one) before anything is awaited, so a request
+   * still in flight for it cannot reconnect backends afterwards, then the session is cleaned up.
+   */
+  async endSession(sessionId: string): Promise<void> {
+    mcpServerPool.markSessionEnded(sessionId);
+    const internalSessionId = this.activeServers[sessionId]?.internalSessionId;
+    if (internalSessionId && internalSessionId !== sessionId) {
+      mcpServerPool.markSessionEnded(internalSessionId);
+    }
+    await this.cleanupSession(sessionId);
+  }
+
+  /**
    * Cleanup a session by sessionId
    */
   async cleanupSession(sessionId: string): Promise<void> {

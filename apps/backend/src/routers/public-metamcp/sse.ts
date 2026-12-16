@@ -68,7 +68,8 @@ const cleanupSession = async (sessionId: string, transport?: Transport) => {
     sessionOwners.delete(sessionId);
 
     // Clean up MetaMCP server pool session
-    await metaMcpServerPool.cleanupSession(sessionId);
+    // The client's session is over: end it for good, so nothing in flight can reconnect it.
+    await metaMcpServerPool.endSession(sessionId);
 
     logger.info(`Session ${sessionId} cleanup completed successfully`);
   } catch (error) {
@@ -158,13 +159,24 @@ sseRouter.get(
       );
 
       // Record the owner. If a newer stream of the same key took this place while it was being
-      // set up, close this one.
+      // set up, end this one and answer 409.
       if (reservation) {
         if (!sessionOwners.commit(reservation, sessionId, principal)) {
           logger.info(
             `SSE session ${sessionId} superseded by a newer session of the same API key (MAX_SESSIONS_PER_API_KEY)`,
           );
           await cleanupSession(sessionId, webAppTransport).catch(() => {});
+          // The transport was never started, so closing it sent nothing. Answer as streamable
+          // HTTP does.
+          if (!res.headersSent) {
+            res.status(409).json({
+              error: "Session superseded",
+              message:
+                "A newer session of this API key took its place (MAX_SESSIONS_PER_API_KEY)",
+            });
+          } else {
+            res.end();
+          }
           return;
         }
       } else {

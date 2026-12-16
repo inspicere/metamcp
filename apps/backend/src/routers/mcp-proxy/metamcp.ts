@@ -97,6 +97,9 @@ const cleanupSession = async (sessionId: string) => {
 
   // Drop ownership first so a failing close below cannot leave it behind.
   sessionOwners.delete(sessionId);
+  // Mark the pool session ended before anything is awaited, so a request still in flight for
+  // it cannot reconnect backends once it is gone.
+  mcpServerPool.markSessionEnded(sessionId);
 
   // Clean up transport
   const transport = webAppTransports.get(sessionId);
@@ -113,7 +116,7 @@ const cleanupSession = async (sessionId: string) => {
   }
 
   // Clean up session connections
-  await mcpServerPool.cleanupSession(sessionId);
+  await mcpServerPool.endSession(sessionId);
 };
 
 metamcpRouter.get("/:uuid/mcp", async (req, res) => {

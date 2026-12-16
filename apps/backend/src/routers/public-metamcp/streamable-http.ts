@@ -114,7 +114,8 @@ const cleanupSession = async (
     sessionOwners.delete(sessionId);
 
     // Clean up MetaMCP server pool session
-    await metaMcpServerPool.cleanupSession(sessionId);
+    // The client's session is over: end it for good, so nothing in flight can reconnect it.
+    await metaMcpServerPool.endSession(sessionId);
 
     logger.info(`Session ${sessionId} cleanup completed successfully`);
   } catch (error) {
