@@ -13,6 +13,7 @@ import {
   namespacesTable,
   usersTable,
 } from "../db/schema";
+import { parseBool } from "./parse-bool";
 import { withBootstrapSignup } from "./signup-gate";
 
 /**
@@ -86,14 +87,6 @@ type EnvConfig = {
 const BOOTSTRAP_COMPLETE_KEY = "BOOTSTRAP_COMPLETE";
 const BOOTSTRAP_USER_PASSWORD_FP_PREFIX =
   "BOOTSTRAP_USER_PASSWORD_FINGERPRINT_";
-
-function parseBool(value: string | undefined, def: boolean): boolean {
-  if (value === undefined) return def;
-  const v = value.trim().toLowerCase();
-  if (["1", "true", "yes", "y", "on"].includes(v)) return true;
-  if (["0", "false", "no", "n", "off"].includes(v)) return false;
-  return def;
-}
 
 function nonEmpty(value: string | undefined): string | undefined {
   const v = value?.trim();
