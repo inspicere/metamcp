@@ -1,3 +1,5 @@
+import { adminToolsDisabled } from "./admin-tools-switch";
+
 export interface AdminToolsSessionContext {
   enabled: boolean;
   userId: string;
@@ -18,6 +20,9 @@ export function setAdminToolsContext(
 export function getAdminToolsContext(
   internalSessionId: string,
 ): AdminToolsSessionContext | undefined {
+  // tools/list and tools/call read the context here, so the deployment-wide switch also hides
+  // a context recorded before it was set (a pooled server keeps its context).
+  if (adminToolsDisabled()) return undefined;
   return adminContextByInternalSessionId.get(internalSessionId);
 }
 

@@ -4,6 +4,7 @@ import type { ApiKeyAuthenticatedRequest } from "@/middleware/api-key-oauth.midd
 import logger from "@/utils/logger";
 
 import type { AdminToolsOptions } from "../metamcp/metamcp-server-pool";
+import { adminToolsDisabled } from "./admin-tools-switch";
 import { resolveAdminUserIdFromRequest } from "./resolve-auth-user";
 
 function extractAuthToken(req: ApiKeyAuthenticatedRequest): string | undefined {
@@ -24,7 +25,8 @@ export async function buildAdminToolsOptions(
   endpoint: DatabaseEndpoint,
   authReq: ApiKeyAuthenticatedRequest,
 ): Promise<AdminToolsOptions | undefined> {
-  if (!endpoint.enable_metamcp_admin_tools) {
+  // The deployment-wide switch wins over the per-endpoint flag.
+  if (adminToolsDisabled() || !endpoint.enable_metamcp_admin_tools) {
     return undefined;
   }
 
