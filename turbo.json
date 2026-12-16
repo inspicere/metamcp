@@ -3,6 +3,7 @@
   "ui": "tui",
   "globalEnv": [
     "PORT",
+    "REVOKED_KEY_SWEEP_MS",
     "APP_URL",
     "METAMCP_ADMIN_EMAILS",
     "TRUST_PROXY",

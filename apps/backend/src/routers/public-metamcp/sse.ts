@@ -11,11 +11,16 @@ import { rateLimitMiddleware } from "@/middleware/rate-limit.middleware";
 import logger from "@/utils/logger";
 
 import { buildAdminToolsOptions } from "../../lib/admin-mcp/build-admin-tools-options";
+import { isApiKeyActive } from "../../lib/api-key-status";
 import { extractClientHeaders } from "../../lib/metamcp/header-forwarding";
 import { MetaMCPHandlerContext } from "../../lib/metamcp/metamcp-middleware/functional-middleware";
 import { metaMcpServerPool } from "../../lib/metamcp/metamcp-server-pool";
 import { SessionLifetimeManagerImpl } from "../../lib/session-lifetime-manager";
-import { SessionOwners, sessionPrincipal } from "../../lib/session-owner";
+import {
+  SessionOwners,
+  sessionPrincipalOrNull,
+  startRevokedKeySweep,
+} from "../../lib/session-owner";
 
 const sseRouter = express.Router();
 
@@ -88,9 +93,13 @@ sseRouter.get(
         `New public endpoint SSE connection request for ${endpointName} -> namespace ${namespaceUuid}`,
       );
 
-      // Who is opening the stream; fails before anything is created if the auth middleware
-      // left the caller's identity out.
-      const principal = sessionPrincipal(authReq);
+      // Who is opening the stream. If the auth middleware left the caller's identity out,
+      // refuse with 401 before anything is created.
+      const principal = sessionPrincipalOrNull(authReq);
+      if (principal === null) {
+        res.status(401).json({ error: "Unauthorized" });
+        return;
+      }
 
       const webAppTransport = new SSEServerTransport(
         `/metamcp/${endpointName}/message`,
@@ -126,7 +135,11 @@ sseRouter.get(
       );
 
       sessionManager.addSession(sessionId, webAppTransport);
-      sessionOwners.set(sessionId, principal);
+      sessionOwners.set(
+        sessionId,
+        principal,
+        authReq.authMethod === "api_key" ? authReq.apiKeyUuid : undefined,
+      );
 
       // Handle cleanup when connection closes
       res.on("close", async () => {
@@ -162,12 +175,13 @@ sseRouter.post(
       const transport = sessionManager.getSession(
         sessionId as string,
       ) as SSEServerTransport;
+      const principal = sessionPrincipalOrNull(
+        req as ApiKeyAuthenticatedRequest,
+      );
       if (
         !transport ||
-        !sessionOwners.owns(
-          sessionId as string,
-          sessionPrincipal(req as ApiKeyAuthenticatedRequest),
-        )
+        principal === null ||
+        !sessionOwners.owns(sessionId as string, principal)
       ) {
         res.status(404).end("Session not found");
         return;
@@ -185,4 +199,10 @@ sessionManager.startCleanupTimer(async (sessionId, transport) => {
   await cleanupSession(sessionId, transport);
 });
 
+// A revoked key's open streams end within one sweep (lib/session-owner.ts).
+startRevokedKeySweep(sessionOwners, isApiKeyActive, (sessionId) =>
+  cleanupSession(sessionId),
+);
+
+export { sessionOwners as sseSessionOwners };
 export default sseRouter;

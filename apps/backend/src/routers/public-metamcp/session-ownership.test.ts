@@ -32,11 +32,21 @@ vi.mock("@/middleware/lookup-endpoint-middleware", () => ({
 }));
 
 // Two TESTONLY keys that belong to the same MetaMCP user, as happens when one account issues
-// a key to each of several people.
+// a key to each of several people. Key c is revoked mid-test, and the last one is a key the
+// middleware "authenticates" without a key uuid, as a middleware regression might.
 const KEYS: Record<string, string> = {
   "TESTONLY-key-a": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   "TESTONLY-key-b": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+  "TESTONLY-key-c": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  "TESTONLY-no-uuid": "",
 };
+
+// Keys revoked since their sessions were opened. The sweep runs every second here.
+const revoked = new Set<string>();
+process.env.REVOKED_KEY_SWEEP_MS = "1000";
+vi.mock("../../lib/api-key-status", () => ({
+  isApiKeyActive: async (uuid: string) => !revoked.has(uuid),
+}));
 
 vi.mock("@/middleware/api-key-oauth.middleware", () => ({
   authenticateApiKey: (
@@ -44,13 +54,14 @@ vi.mock("@/middleware/api-key-oauth.middleware", () => ({
     res: express.Response,
     next: express.NextFunction,
   ) => {
-    const uuid = KEYS[(req.headers["x-api-key"] as string) || ""];
-    if (!uuid) {
+    const presented = (req.headers["x-api-key"] as string) || "";
+    const uuid = KEYS[presented];
+    if (uuid === undefined) {
       res.status(401).json({ error: "invalid_api_key" });
       return;
     }
     const r = req as unknown as Record<string, unknown>;
-    r.apiKeyUuid = uuid;
+    r.apiKeyUuid = uuid || undefined;
     r.apiKeyUserId = "admin-user";
     r.authMethod = "api_key";
     next();
@@ -114,14 +125,20 @@ vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", () => ({
 vi.mock("@modelcontextprotocol/sdk/server/sse.js", () => ({
   SSEServerTransport: class {
     sessionId = randomUUID();
+    private res?: express.Response;
     constructor(_path: string, res: express.Response) {
+      this.res = res;
       res.writeHead(200, { "content-type": "text/event-stream" });
       res.write(`data: ${this.sessionId}\n\n`);
     }
     async handlePostMessage(_req: express.Request, res: express.Response) {
       res.status(202).end("Accepted");
     }
-    async close() {}
+    // As the SDK's: closing the transport ends the stream.
+    async close() {
+      this.res?.end();
+      this.res = undefined;
+    }
   },
 }));
 
@@ -253,4 +270,78 @@ describe("SSE: /message is usable only with the key that opened the stream", () 
     expect((await post(A)).status).toBe(202);
     ctrl.abort();
   });
+});
+
+describe("a middleware that leaves the key uuid out gets 401/404, never 500", () => {
+  const BROKEN = "TESTONLY-no-uuid";
+
+  it("refuses a new streamable-HTTP session with 401", async () => {
+    expect((await mcp("POST", BROKEN)).status).toBe(401);
+  });
+
+  it("answers an existing session ID with 404 on GET, POST and DELETE", async () => {
+    const sid = await newSession(A);
+    for (const method of ["GET", "POST", "DELETE"]) {
+      expect((await mcp(method, BROKEN, sid)).status).toBe(404);
+    }
+    expect((await mcp("POST", A, sid)).status).toBe(200);
+  });
+
+  it("refuses a new SSE stream with 401 and /message with 404", async () => {
+    const res = await fetch(`${base}/example/sse`, {
+      headers: { "x-api-key": BROKEN },
+    });
+    expect(res.status).toBe(401);
+    const msg = await fetch(
+      `${base}/example/message?sessionId=${randomUUID()}`,
+      {
+        method: "POST",
+        headers: { "x-api-key": BROKEN, "content-type": "application/json" },
+        body: "{}",
+      },
+    );
+    expect(msg.status).toBe(404);
+  });
+});
+
+describe("a revoked key's open sessions end", () => {
+  const C = "TESTONLY-key-c";
+  const CU = KEYS[C];
+
+  it("ends its streamable-HTTP sessions and its SSE stream within one sweep", async () => {
+    const { streamableHttpSessionOwners } = await import("./streamable-http");
+    const sid = await newSession(C);
+    const other = await newSession(A);
+
+    const ctrl = new AbortController();
+    const res = await fetch(`${base}/example/sse`, {
+      headers: { "x-api-key": C },
+      signal: ctrl.signal,
+    });
+    expect(res.status).toBe(200);
+    if (!res.body) throw new Error("no SSE body");
+    const reader = res.body.getReader();
+    await reader.read(); // the endpoint event
+
+    revoked.add(CU);
+    await new Promise((r) => setTimeout(r, 2500));
+
+    expect(streamableHttpSessionOwners.byApiKey().has(CU)).toBe(false);
+    expect(streamableHttpSessionOwners.owns(sid, `example|api_key:${CU}`)).toBe(
+      false,
+    );
+    // The other key's session is untouched.
+    expect((await mcp("POST", A, other)).status).toBe(200);
+    // The stream the revoked key opened has been closed by the server.
+    const next = await Promise.race([
+      reader
+        .read()
+        .then((r) => (r.done ? "closed" : "data"))
+        .catch(() => "closed"),
+      new Promise((r) => setTimeout(() => r("still open"), 1500)),
+    ]);
+    expect(next).toBe("closed");
+    ctrl.abort();
+    revoked.delete(CU);
+  }, 10_000);
 });

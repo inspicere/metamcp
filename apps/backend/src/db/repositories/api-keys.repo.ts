@@ -166,6 +166,15 @@ export class ApiKeysRepository {
     return apiKey;
   }
 
+  // True when a key with this uuid exists and is active (the revoked-key sweep).
+  async isActive(uuid: string): Promise<boolean> {
+    const [apiKey] = await db
+      .select({ is_active: apiKeysTable.is_active })
+      .from(apiKeysTable)
+      .where(eq(apiKeysTable.uuid, uuid));
+    return apiKey?.is_active === true;
+  }
+
   async validateApiKey(key: string): Promise<{
     valid: boolean;
     user_id?: string | null;
