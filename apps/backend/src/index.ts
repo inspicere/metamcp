@@ -1,6 +1,7 @@
 import express from "express";
 
 import { auth } from "./auth";
+import { isFatalBootstrapError } from "./lib/registration-controls";
 import { initializeIdleServers, initializeOnStartup } from "./lib/startup";
 import mcpProxyRouter from "./routers/mcp-proxy";
 import oauthRouter from "./routers/oauth";
@@ -123,7 +124,13 @@ async function start(): Promise<void> {
 
 start().catch((err) => {
   console.error("❌ Fatal startup error:", err);
-  // Do not throw - keep consistent with other startup behavior
+  // Do not throw - keep consistent with other startup behavior. A registration control that
+  // could not be recorded as closed is the exception: exit, so the container restarts or stops
+  // visibly instead of staying up without a listener.
+  if (isFatalBootstrapError(err)) {
+    // eslint-disable-next-line no-process-exit -- intentional: refuse to run with registration possibly open
+    process.exit(1);
+  }
 });
 
 // Graceful shutdown: clean up MCP server pools on SIGTERM/SIGINT

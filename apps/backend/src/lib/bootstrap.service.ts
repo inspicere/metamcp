@@ -1,6 +1,5 @@
 import crypto from "node:crypto";
 
-import { ConfigKeyEnum } from "@repo/zod-types";
 import { and, eq, isNull, notInArray } from "drizzle-orm";
 
 import { auth } from "../auth";
@@ -14,6 +13,7 @@ import {
   usersTable,
 } from "../db/schema";
 import { parseBool } from "./parse-bool";
+import { applyRegistrationControls } from "./registration-controls";
 import { withBootstrapSignup } from "./signup-gate";
 
 /**
@@ -984,25 +984,9 @@ export async function initializeEnvironmentConfiguration(): Promise<void> {
 
   // Registration controls (applied every run)
   console.log("🔧 Setting registration controls...");
-  try {
-    await upsertConfig(
-      ConfigKeyEnum.enum.DISABLE_SIGNUP,
-      config.disableUiRegistration.toString(),
-      "Whether new user signup is disabled",
-    );
-  } catch (err) {
-    console.warn("⚠️ Failed to set UI registration control:", err);
-  }
-
-  try {
-    await upsertConfig(
-      ConfigKeyEnum.enum.DISABLE_SSO_SIGNUP,
-      config.disableSsoRegistration.toString(),
-      "Whether new user signup via SSO/OAuth is disabled",
-    );
-  } catch (err) {
-    console.warn("⚠️ Failed to set SSO registration control:", err);
-  }
+  // Throws RegistrationControlError when a path that should be closed cannot be recorded as
+  // closed; startup.ts then refuses to start (lib/registration-controls.ts).
+  await applyRegistrationControls(config, upsertConfig);
 
   console.log(
     `✓ Registration controls set: UI=${!config.disableUiRegistration}, SSO=${!config.disableSsoRegistration}`,

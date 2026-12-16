@@ -6,11 +6,14 @@ import { metaMcpServerPool } from "./metamcp";
 import { serverErrorTracker } from "./metamcp/server-error-tracker";
 import { convertDbServerToParams } from "./metamcp/utils";
 import { parseBool } from "./parse-bool";
+import { isFatalBootstrapError } from "./registration-controls";
 
 /**
  * Startup initialization that must happen before the HTTP server begins listening.
  *
- * IMPORTANT: This function does not prevent the app from starting unless BOOTSTRAP_FAIL_HARD=true.
+ * IMPORTANT: This function does not prevent the app from starting unless BOOTSTRAP_FAIL_HARD=true,
+ * with one exception: if bootstrap wants registration closed and cannot record that, it throws
+ * whatever BOOTSTRAP_FAIL_HARD says, so the server does not listen with registration open.
  */
 export async function initializeOnStartup(): Promise<void> {
   const enableEnvBootstrap = parseBool(process.env.BOOTSTRAP_ENABLE, true);
@@ -24,7 +27,7 @@ export async function initializeOnStartup(): Promise<void> {
         "❌ Error initializing environment-based configuration (ignored):",
         err,
       );
-      if (failHard) {
+      if (failHard || isFatalBootstrapError(err)) {
         throw err;
       }
     }
