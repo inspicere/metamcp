@@ -1,4 +1,9 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+
+const warn = vi.hoisted(() => vi.fn());
+vi.mock("@/utils/logger", () => ({
+  default: { info() {}, warn, error() {}, debug() {} },
+}));
 
 import { publicOpenApiEnabled } from "./public-openapi";
 
@@ -19,9 +24,20 @@ describe("public OpenAPI switch", () => {
     }
   });
 
-  it("keeps the default for an empty or unrecognised value", () => {
+  it("keeps the default for an empty or unrecognised value, and warns", () => {
     for (const v of ["", "disabled", "nope"]) {
+      warn.mockClear();
       expect(publicOpenApiEnabled({ PUBLIC_OPENAPI_ENABLED: v })).toBe(true);
+      expect(warn).toHaveBeenCalledTimes(1);
     }
+  });
+
+  it("does not warn for a recognised value or when unset", () => {
+    warn.mockClear();
+    for (const v of ["false", "on", "0"]) {
+      publicOpenApiEnabled({ PUBLIC_OPENAPI_ENABLED: v });
+    }
+    publicOpenApiEnabled({});
+    expect(warn).not.toHaveBeenCalled();
   });
 });

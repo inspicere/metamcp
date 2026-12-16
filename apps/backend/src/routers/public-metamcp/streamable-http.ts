@@ -18,6 +18,8 @@ import { MetaMCPHandlerContext } from "../../lib/metamcp/metamcp-middleware/func
 import { metaMcpServerPool } from "../../lib/metamcp/metamcp-server-pool";
 import { SessionLifetimeManagerImpl } from "../../lib/session-lifetime-manager";
 import {
+  evictOldestSessionsOfKey,
+  maxSessionsPerApiKeyFromEnv,
   SessionOwners,
   sessionPrincipalOrNull,
   startRevokedKeySweep,
@@ -198,6 +200,23 @@ streamableHttpRouter.post(
         if (principal === null) {
           res.status(401).json({ error: "Unauthorized" });
           return;
+        }
+
+        // MAX_SESSIONS_PER_API_KEY: a key at its limit ends its own oldest sessions first
+        // (lib/session-owner.ts). API-key sessions only; OAuth and unauthenticated ones are not
+        // counted.
+        if (authReq.authMethod === "api_key" && authReq.apiKeyUuid) {
+          const evicted = await evictOldestSessionsOfKey(
+            sessionOwners,
+            authReq.apiKeyUuid,
+            maxSessionsPerApiKeyFromEnv(),
+            (sessionId) => cleanupSession(sessionId),
+          );
+          if (evicted.length > 0) {
+            logger.info(
+              `Ended ${evicted.length} oldest session(s) of API key ${authReq.apiKeyUuid} at MAX_SESSIONS_PER_API_KEY`,
+            );
+          }
         }
 
         // Generate session ID upfront

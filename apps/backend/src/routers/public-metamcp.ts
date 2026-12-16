@@ -43,12 +43,12 @@ publicEndpointsRouter.use(streamableHttpRouter);
 publicEndpointsRouter.use(sseRouter);
 
 // Use OpenAPI router for /api and /openapi.json routes, unless switched off
-// (PUBLIC_OPENAPI_ENABLED=false, lib/public-openapi.ts).
+// (PUBLIC_OPENAPI_ENABLED set to an off value, lib/public-openapi.ts).
 if (publicOpenApiEnabled()) {
   publicEndpointsRouter.use(openApiRouter);
 } else {
   logger.info(
-    "Public OpenAPI routes are disabled (PUBLIC_OPENAPI_ENABLED=false)",
+    "Public OpenAPI routes are disabled (PUBLIC_OPENAPI_ENABLED is off)",
   );
 }
 

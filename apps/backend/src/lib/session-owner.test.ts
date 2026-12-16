@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 
 import {
   endSessionsOfRevokedKeys,
+  evictOldestSessionsOfKey,
+  maxSessionsPerApiKeyFromEnv,
   revokedKeySweepMs,
   SessionOwners,
   sessionPrincipal,
@@ -169,5 +171,62 @@ describe("revoked keys end their sessions", () => {
     expect(revokedKeySweepMs({ REVOKED_KEY_SWEEP_MS: "5000" })).toBe(5000);
     expect(revokedKeySweepMs({ REVOKED_KEY_SWEEP_MS: "10" })).toBe(30_000);
     expect(revokedKeySweepMs({ REVOKED_KEY_SWEEP_MS: "x" })).toBe(30_000);
+  });
+});
+
+describe("per-key session cap", () => {
+  it("reads MAX_SESSIONS_PER_API_KEY, with unset, 0 and junk meaning no limit", () => {
+    expect(maxSessionsPerApiKeyFromEnv({})).toBe(0);
+    expect(maxSessionsPerApiKeyFromEnv({ MAX_SESSIONS_PER_API_KEY: "0" })).toBe(
+      0,
+    );
+    expect(
+      maxSessionsPerApiKeyFromEnv({ MAX_SESSIONS_PER_API_KEY: "many" }),
+    ).toBe(0);
+    expect(maxSessionsPerApiKeyFromEnv({ MAX_SESSIONS_PER_API_KEY: "3" })).toBe(
+      3,
+    );
+  });
+
+  it("ends the key's oldest sessions so the new one fits, and no other key's", async () => {
+    const owners = new SessionOwners();
+    owners.set("a1", "e|api_key:a", "a");
+    owners.set("b1", "e|api_key:b", "b");
+    owners.set("a2", "e|api_key:a", "a");
+    owners.set("a3", "e|api_key:a", "a");
+    const ended: string[] = [];
+    const evicted = await evictOldestSessionsOfKey(
+      owners,
+      "a",
+      2,
+      async (s) => {
+        ended.push(s);
+      },
+    );
+    expect(evicted).toEqual(["a1", "a2"]);
+    expect(ended).toEqual(["a1", "a2"]);
+    expect(owners.byApiKey().get("a")).toEqual(["a3"]);
+    expect(owners.byApiKey().get("b")).toEqual(["b1"]);
+  });
+
+  it("does nothing below the cap or with no limit", async () => {
+    const owners = new SessionOwners();
+    owners.set("a1", "e|api_key:a", "a");
+    const end = async () => {
+      throw new Error("must not be called");
+    };
+    expect(await evictOldestSessionsOfKey(owners, "a", 2, end)).toEqual([]);
+    expect(await evictOldestSessionsOfKey(owners, "a", 0, end)).toEqual([]);
+    expect(owners.byApiKey().get("a")).toEqual(["a1"]);
+  });
+
+  it("forgets an evicted session even if ending it fails", async () => {
+    const owners = new SessionOwners();
+    owners.set("a1", "e|api_key:a", "a");
+    const evicted = await evictOldestSessionsOfKey(owners, "a", 1, async () => {
+      throw new Error("fixture cleanup failure");
+    });
+    expect(evicted).toEqual(["a1"]);
+    expect(owners.byApiKey().has("a")).toBe(false);
   });
 });

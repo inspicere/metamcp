@@ -141,3 +141,46 @@ export function startRevokedKeySweep(
   timer.unref?.();
   return timer;
 }
+
+// ── Per-key session cap ─────────────────────────────────────────────────────────
+// Streamable-HTTP sessions live until DELETE or the idle cleanup, and each one holds a backend
+// connection per server, which the pool caps per server. Without a per-key limit, one key (by
+// design, or a client that exits without DELETE) can hold enough sessions to fill every
+// server's cap for everyone else. With MAX_SESSIONS_PER_API_KEY set, a key opening a session
+// at its limit ends its own oldest sessions first, so the only sessions displaced are its own
+// and a person's forgotten sessions never lock them out.
+
+/** MAX_SESSIONS_PER_API_KEY: a positive integer, or no limit (0) when unset, 0 or invalid. */
+export function maxSessionsPerApiKeyFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const n = Number.parseInt(env.MAX_SESSIONS_PER_API_KEY ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * Before `apiKeyUuid` opens one more session, ends its oldest sessions until it holds fewer
+ * than `limit`, through `end` (the same cleanup the revoked-key sweep uses), and returns their
+ * IDs. A limit of 0 means no limit. Sessions are ordered by when they were recorded.
+ */
+export async function evictOldestSessionsOfKey(
+  owners: SessionOwners,
+  apiKeyUuid: string,
+  limit: number,
+  end: (sessionId: string) => Promise<void>,
+): Promise<string[]> {
+  if (limit <= 0) return [];
+  const sessionIds = owners.byApiKey().get(apiKeyUuid) ?? [];
+  const excess = sessionIds.length - (limit - 1);
+  const evicted: string[] = [];
+  for (const sid of sessionIds.slice(0, Math.max(0, excess))) {
+    try {
+      await end(sid);
+    } catch {
+      // cleanup logs its own failure and still forgets the session
+    }
+    owners.delete(sid);
+    evicted.push(sid);
+  }
+  return evicted;
+}

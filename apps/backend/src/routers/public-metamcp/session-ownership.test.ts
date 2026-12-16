@@ -5,7 +5,15 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 
 import express from "express";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import {
+  afterAll,
+  afterEach,
+  beforeAll,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 
 vi.mock("@/utils/logger", () => ({
   default: { info() {}, warn() {}, error() {}, debug() {} },
@@ -38,6 +46,9 @@ const KEYS: Record<string, string> = {
   "TESTONLY-key-a": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
   "TESTONLY-key-b": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
   "TESTONLY-key-c": "cccccccc-cccc-4ccc-8ccc-cccccccccccc",
+  "TESTONLY-key-d": "dddddddd-dddd-4ddd-8ddd-dddddddddddd",
+  "TESTONLY-key-e": "eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee",
+  "TESTONLY-key-f": "ffffffff-ffff-4fff-8fff-ffffffffffff",
   "TESTONLY-no-uuid": "",
 };
 
@@ -366,4 +377,82 @@ describe("a revoked key's open sessions end", () => {
     ctrl.abort();
     revoked.delete(CU);
   }, 10_000);
+});
+
+describe("MAX_SESSIONS_PER_API_KEY", () => {
+  const D = "TESTONLY-key-d";
+  const E = "TESTONLY-key-e";
+  const F = "TESTONLY-key-f";
+
+  afterEach(() => {
+    delete process.env.MAX_SESSIONS_PER_API_KEY;
+  });
+
+  it("a key at the cap that opens a new session ends its own oldest one, and nobody else's", async () => {
+    process.env.MAX_SESSIONS_PER_API_KEY = "2";
+    const d1 = await newSession(D);
+    const d2 = await newSession(D);
+    const b1 = await newSession(B);
+
+    const d3 = await newSession(D);
+
+    // D's oldest session is gone: transport closed, pool session released, ID unusable.
+    expect(httpTransports.get(d1)?.closed).toBe(true);
+    expect(poolCleanups).toContain(d1);
+    expect((await mcp("POST", D, d1)).status).toBe(404);
+    // D's newer sessions work.
+    expect((await mcp("POST", D, d2)).status).toBe(200);
+    expect((await mcp("POST", D, d3)).status).toBe(200);
+    expect(httpTransports.get(d2)?.closed).toBe(false);
+    // Another key's session is untouched.
+    expect(httpTransports.get(b1)?.closed).toBe(false);
+    expect(poolCleanups).not.toContain(b1);
+    expect((await mcp("POST", B, b1)).status).toBe(200);
+  });
+
+  it("ends the same key's oldest SSE stream when it opens one over the cap", async () => {
+    process.env.MAX_SESSIONS_PER_API_KEY = "1";
+    const open = async (key: string) => {
+      const ctrl = new AbortController();
+      const res = await fetch(`${base}/example/sse`, {
+        headers: { "x-api-key": key },
+        signal: ctrl.signal,
+      });
+      expect(res.status).toBe(200);
+      if (!res.body) throw new Error("no SSE body");
+      const reader = res.body.getReader();
+      await reader.read();
+      return { ctrl, reader };
+    };
+    const state = (reader: ReadableStreamDefaultReader<Uint8Array>) =>
+      Promise.race([
+        reader
+          .read()
+          .then((r) => (r.done ? "closed" : "data"))
+          .catch(() => "closed"),
+        new Promise((r) => setTimeout(() => r("still open"), 500)),
+      ]);
+
+    const first = await open(F);
+    const other = await open(A);
+    const second = await open(F);
+
+    expect(await state(first.reader)).toBe("closed");
+    expect(await state(other.reader)).toBe("still open");
+    expect(await state(second.reader)).toBe("still open");
+    for (const s of [first, other, second]) s.ctrl.abort();
+  });
+
+  it("sets no limit when unset or 0", async () => {
+    for (const value of [undefined, "0"]) {
+      if (value === undefined) delete process.env.MAX_SESSIONS_PER_API_KEY;
+      else process.env.MAX_SESSIONS_PER_API_KEY = value;
+      const ids: string[] = [];
+      for (let i = 0; i < 4; i++) ids.push(await newSession(E));
+      for (const id of ids) {
+        expect(httpTransports.get(id)?.closed).toBe(false);
+        expect((await mcp("POST", E, id)).status).toBe(200);
+      }
+    }
+  });
 });
