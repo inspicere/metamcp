@@ -76,10 +76,19 @@ vi.mock("@/middleware/rate-limit.middleware", () => ({
   ) => next(),
 }));
 
+// Every streamable-HTTP transport the fake creates, by session ID, and every pool session the
+// routers release.
+const { httpTransports, poolCleanups } = vi.hoisted(() => ({
+  httpTransports: new Map<string, { closed: boolean }>(),
+  poolCleanups: [] as string[],
+}));
+
 vi.mock("../../lib/metamcp/metamcp-server-pool", () => ({
   metaMcpServerPool: {
     getServer: async () => ({ server: { connect: async () => {} } }),
-    cleanupSession: async () => {},
+    cleanupSession: async (sessionId: string) => {
+      poolCleanups.push(sessionId);
+    },
   },
 }));
 
@@ -112,13 +121,20 @@ vi.mock("../../lib/session-lifetime-manager", () => ({
 vi.mock("@modelcontextprotocol/sdk/server/streamableHttp.js", () => ({
   StreamableHTTPServerTransport: class {
     sessionId?: string;
+    closed = false;
     constructor(private opts: { sessionIdGenerator: () => string }) {}
     async handleRequest(_req: express.Request, res: express.Response) {
-      if (!this.sessionId) this.sessionId = this.opts.sessionIdGenerator();
+      if (!this.sessionId) {
+        this.sessionId = this.opts.sessionIdGenerator();
+        httpTransports.set(this.sessionId, this);
+      }
       res.setHeader("mcp-session-id", this.sessionId);
       res.status(200).json({ ok: true });
     }
-    async close() {}
+    // Recorded so tests can check that ending a session really closed its transport.
+    async close() {
+      this.closed = true;
+    }
   },
 }));
 
@@ -327,6 +343,12 @@ describe("a revoked key's open sessions end", () => {
     await new Promise((r) => setTimeout(r, 2500));
 
     expect(streamableHttpSessionOwners.byApiKey().has(CU)).toBe(false);
+    // The sweep really ended the session: its transport is closed and its backend session in
+    // the pool released. Another key's transport is left open.
+    expect(httpTransports.get(sid)?.closed).toBe(true);
+    expect(poolCleanups).toContain(sid);
+    expect(httpTransports.get(other)?.closed).toBe(false);
+    expect(poolCleanups).not.toContain(other);
     expect(streamableHttpSessionOwners.owns(sid, `example|api_key:${CU}`)).toBe(
       false,
     );
