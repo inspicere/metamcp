@@ -1,4 +1,14 @@
-/** Regression tests for cap-reuse ownership during public session deletion. */
+/**
+ * Regression tests for connection ownership during session deletion.
+ *
+ * The pool used to lend a live connection to a second session at the per-server cap and to
+ * recycle a session's connection into the idle pool when it ended. Both hand one session's
+ * backend connection (and its state or forwarded credentials) to another session, possibly
+ * of another API key or user, so neither happens any more: at the cap the second session gets
+ * no connection, and a session's connections are destroyed when it ends. The tests below that
+ * build a shared client by hand cover state the pool no longer creates; they check that such a
+ * client is still closed exactly once and never published as idle.
+ */
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Stub backend connection/configuration imports so these ownership tests
@@ -75,7 +85,7 @@ function deferred() {
   return { promise, resolve };
 }
 
-describe("McpServerPool.cleanupSession shared connection ownership", () => {
+describe("McpServerPool.cleanupSession connection ownership", () => {
   let pool: McpServerPool;
   let internals: Internals;
 
@@ -97,7 +107,7 @@ describe("McpServerPool.cleanupSession shared connection ownership", () => {
     internals.sessionTimestamps[id] = 1;
   }
 
-  it("preserves the client borrowed through getSession at the per-server cap", async () => {
+  it("refuses a second session at the per-server cap instead of lending it the owner's client", async () => {
     pool = new PoolConstructor(1, 100, 1);
     internals = pool as unknown as Internals;
     const shared = makeFakeClient();
@@ -111,14 +121,14 @@ describe("McpServerPool.cleanupSession shared connection ownership", () => {
       created_at: "2026-01-01T00:00:00Z",
       status: "ACTIVE",
     });
-    expect(borrowed).toBe(shared);
-    internals.idleSessions.server = makeFakeClient();
+    expect(borrowed).toBeUndefined();
+    expect(internals.activeSessions.borrower?.server).toBeUndefined();
+    expect(internals.activeSessions.owner.server).toBe(shared);
 
     await pool.cleanupSession("owner");
 
-    expect(shared.cleanup).not.toHaveBeenCalled();
-    expect(internals.activeSessions.borrower.server).toBe(shared);
-    expect(shared.closed).toBe(false);
+    expect(shared.cleanup).toHaveBeenCalledTimes(1);
+    expect(internals.idleSessions.server).not.toBe(shared);
   });
 
   it("does not close a borrower when another session is deleted with idle occupied", async () => {
@@ -148,14 +158,15 @@ describe("McpServerPool.cleanupSession shared connection ownership", () => {
     expect(shared.cleanup).not.toHaveBeenCalled();
   });
 
-  it("recycles the client only after its last owner releases it", async () => {
+  it("destroys a shared client once its last session releases it, and never recycles it", async () => {
     const shared = makeFakeClient();
     session("owner", { server: shared });
     session("borrower", { server: shared });
     await pool.cleanupSession("owner");
-    await pool.cleanupSession("borrower");
-    expect(internals.idleSessions.server).toBe(shared);
     expect(shared.cleanup).not.toHaveBeenCalled();
+    await pool.cleanupSession("borrower");
+    expect(internals.idleSessions.server).not.toBe(shared);
+    expect(shared.cleanup).toHaveBeenCalledTimes(1);
     expect(internals.activeSessions).toEqual({});
   });
 
@@ -172,13 +183,13 @@ describe("McpServerPool.cleanupSession shared connection ownership", () => {
     expect(internals.activeSessions).toEqual({});
   });
 
-  it("does not close a connection already retained by the idle pool", async () => {
+  it("destroys a used connection even when the idle pool also points at it", async () => {
     const shared = makeFakeClient();
     session("owner", { server: shared });
     internals.idleSessions.server = shared;
     await pool.cleanupSession("owner");
-    expect(shared.cleanup).not.toHaveBeenCalled();
-    expect(internals.idleSessions.server).toBe(shared);
+    expect(shared.cleanup).toHaveBeenCalledTimes(1);
+    expect(internals.idleSessions.server).toBeUndefined();
   });
 
   it("removes a legacy idle alias while another active borrower remains", async () => {
@@ -190,7 +201,8 @@ describe("McpServerPool.cleanupSession shared connection ownership", () => {
     expect(internals.idleSessions.server).toBeUndefined();
     expect(shared.cleanup).not.toHaveBeenCalled();
     await pool.cleanupSession("borrower");
-    expect(internals.idleSessions.server).toBe(shared);
+    expect(internals.idleSessions.server).toBeUndefined();
+    expect(shared.cleanup).toHaveBeenCalledTimes(1);
   });
 
   it("detaches a session before slow teardown so repeated DELETE cannot close twice", async () => {
@@ -227,11 +239,8 @@ describe("McpServerPool.cleanupSession shared connection ownership", () => {
       gate.resolve();
       await pending;
       expect(internals.activeSessions).toEqual({});
-      if (occupied) expect(shared.cleanup).toHaveBeenCalledTimes(1);
-      else {
-        expect(shared.cleanup).not.toHaveBeenCalled();
-        expect(internals.idleSessions.shared).toBe(shared);
-      }
+      expect(shared.cleanup).toHaveBeenCalledTimes(1);
+      expect(internals.idleSessions.shared).not.toBe(shared);
     },
   );
 

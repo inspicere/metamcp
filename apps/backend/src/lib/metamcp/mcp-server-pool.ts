@@ -17,6 +17,19 @@ export interface McpServerPoolStatus {
   maxConnectionsPerServer?: number;
 }
 
+/**
+ * Per-server connection cap: MAX_CONNECTIONS_PER_SERVER, a positive integer, default 5. It
+ * bounds how many backend processes or connections one MCP server gets (idle + active). A
+ * session that would go over it does not get that server; it is never given another
+ * session's connection instead.
+ */
+export function maxConnectionsPerServerFromEnv(
+  env: NodeJS.ProcessEnv = process.env,
+): number {
+  const n = Number.parseInt(env.MAX_CONNECTIONS_PER_SERVER ?? "", 10);
+  return Number.isFinite(n) && n > 0 ? n : 5;
+}
+
 export class McpServerPool {
   // Singleton instance
   private static instance: McpServerPool | null = null;
@@ -83,7 +96,7 @@ export class McpServerPool {
    */
   static getInstance(
     defaultIdleCount: number = 1,
-    maxConnectionsPerServer: number = 5,
+    maxConnectionsPerServer: number = maxConnectionsPerServerFromEnv(),
   ): McpServerPool {
     if (!McpServerPool.instance) {
       const envMax = parseInt(process.env.MAX_TOTAL_CONNECTIONS || "", 10);
@@ -138,33 +151,6 @@ export class McpServerPool {
   }
 
   /**
-   * Find the oldest active connection for a server UUID (for reuse when at cap)
-   */
-  private findOldestActiveConnectionForServer(
-    serverUuid: string,
-  ): ConnectedClient | undefined {
-    let oldestSessionId: string | undefined;
-    let oldestTimestamp = Infinity;
-
-    for (const [sessionId, sessionServers] of Object.entries(
-      this.activeSessions,
-    )) {
-      if (sessionServers[serverUuid]) {
-        const timestamp = this.sessionTimestamps[sessionId] || Infinity;
-        if (timestamp < oldestTimestamp) {
-          oldestTimestamp = timestamp;
-          oldestSessionId = sessionId;
-        }
-      }
-    }
-
-    if (oldestSessionId) {
-      return this.activeSessions[oldestSessionId]?.[serverUuid];
-    }
-    return undefined;
-  }
-
-  /**
    * Get or create a session for a specific MCP server
    */
   async getSession(
@@ -212,18 +198,16 @@ export class McpServerPool {
       }
     }
 
-    // No idle session available — check per-server cap before spawning
+    // No idle session available. At the per-server cap, refuse rather than hand this session
+    // another session's live connection: sessions can belong to different API keys or users,
+    // and a connection carries backend state and, for forward_headers servers, the first
+    // caller's credentials. Callers already treat undefined as "server unavailable" and leave
+    // it out of this session. Raise MAX_CONNECTIONS_PER_SERVER if sessions hit the cap.
     if (!this.canCreateConnectionForServer(serverUuid)) {
-      // At cap: reuse the oldest active connection instead of spawning
-      const reusable = this.findOldestActiveConnectionForServer(serverUuid);
-      if (reusable) {
-        logger.info(
-          `Reusing existing connection for server ${serverUuid} (at per-server cap ${this.maxConnectionsPerServer})`,
-        );
-        this.activeSessions[sessionId][serverUuid] = reusable;
-        this.sessionToServers[sessionId].add(serverUuid);
-        return reusable;
-      }
+      logger.warn(
+        `Not connecting session ${sessionId} to server ${serverUuid}: per-server cap ${this.maxConnectionsPerServer} reached (MAX_CONNECTIONS_PER_SERVER)`,
+      );
+      return undefined;
     }
 
     const newClient = await this.createNewConnection(params, namespaceUuid);
@@ -489,76 +473,78 @@ export class McpServerPool {
 
   /**
    * Cleanup a session by sessionId.
-   * Recycles healthy connections back to the idle pool instead of destroying them.
+   *
+   * Every connection the session used is destroyed, never recycled into the idle pool: the
+   * next session may belong to a different API key or user, and a used connection carries the
+   * previous session's backend state. Fresh idle connections are then pre-warmed in the
+   * background, as before, for servers that allow idle reuse.
    */
-  async cleanupSession(sessionId: string): Promise<void> {
+  async cleanupSession(
+    sessionId: string,
+    options: { replenishIdle?: boolean } = {},
+  ): Promise<void> {
+    const replenishIdle = options.replenishIdle ?? true;
     const activeSession = this.activeSessions[sessionId];
     if (!activeSession) {
       return;
     }
 
-    // Detach the public session synchronously, before any client cleanup can
-    // yield. The per-server cap may assign the same ConnectedClient to more
-    // than one public session, so this map is an ownership graph rather than
-    // a one-session/one-client relationship. Detaching first makes concurrent
-    // DELETEs observe a single, current set of remaining owners and also makes
-    // a repeated DELETE a no-op while teardown is still in progress.
+    // Detach the session synchronously, before any client cleanup can yield, so a repeated
+    // DELETE while teardown is in progress is a no-op and cannot close a client twice.
     delete this.activeSessions[sessionId];
     delete this.sessionTimestamps[sessionId];
     delete this.sessionToServers[sessionId];
 
-    let recycled = 0;
     let destroyed = 0;
-    let borrowed = 0;
+    let kept = 0;
     const cleanupPromises: Promise<void>[] = [];
 
-    // Decide ownership for every connection without awaiting. This prevents
-    // two concurrent cleanups from both deciding that they own the last
-    // reference after one of them pauses on an earlier, slow teardown.
     for (const [serverUuid, client] of Object.entries(activeSession)) {
+      // The pool no longer assigns one client to two sessions. If some older code path left
+      // a client referenced by another live session anyway, leave it to that session rather
+      // than closing a connection still in use; it is destroyed when that session ends.
       const stillActive = Object.values(this.activeSessions).some(
         (servers) => servers[serverUuid] === client,
       );
-
-      if (stillActive) {
-        // Repair a legacy duplicate idle alias if one exists. A client that is
-        // still active must not be handed to a third session as idle.
-        if (this.idleSessions[serverUuid] === client) {
-          delete this.idleSessions[serverUuid];
-        }
-        borrowed++;
-      } else if (!this.idleSessions[serverUuid]) {
-        // No idle session for this server — recycle the connection
-        this.idleSessions[serverUuid] = client;
-        recycled++;
-        logger.info(
-          `Recycled active connection for server ${serverUuid} to idle pool (session ${sessionId})`,
-        );
-      } else if (this.idleSessions[serverUuid] !== client) {
-        // Already have an idle session — destroy the extra
-        cleanupPromises.push(
-          (async () => {
-            try {
-              await client.cleanup();
-            } catch (error) {
-              logger.error(
-                `Error cleaning up extra connection for server ${serverUuid}:`,
-                error,
-              );
-            }
-          })(),
-        );
-        destroyed++;
-      } else {
-        // A previous owner already retained this exact client as idle.
-        recycled++;
+      if (this.idleSessions[serverUuid] === client) {
+        delete this.idleSessions[serverUuid];
       }
+      if (stillActive) {
+        logger.warn(
+          `Connection for server ${serverUuid} is still referenced by another session; not closing it with session ${sessionId}`,
+        );
+        kept++;
+        continue;
+      }
+
+      cleanupPromises.push(
+        (async () => {
+          try {
+            await client.cleanup();
+          } catch (error) {
+            logger.error(
+              `Error cleaning up connection for server ${serverUuid} (session ${sessionId}):`,
+              error,
+            );
+          }
+        })(),
+      );
+      destroyed++;
     }
 
     await Promise.allSettled(cleanupPromises);
 
+    if (replenishIdle) {
+      for (const serverUuid of Object.keys(activeSession)) {
+        const params = this.serverParamsCache[serverUuid];
+        if (params && !serverRequiresForwardedHeaders(params)) {
+          this.createIdleSessionAsync(serverUuid, params);
+        }
+      }
+    }
+
     logger.info(
-      `Cleaned up session ${sessionId} (borrowed: ${borrowed}, recycled: ${recycled}, destroyed: ${destroyed})`,
+      `Cleaned up session ${sessionId} (destroyed: ${destroyed}, still referenced: ${kept})`,
     );
   }
 
@@ -569,7 +555,9 @@ export class McpServerPool {
     // Cleanup all active sessions
     const activeSessionIds = Object.keys(this.activeSessions);
     await Promise.allSettled(
-      activeSessionIds.map((sessionId) => this.cleanupSession(sessionId)),
+      activeSessionIds.map((sessionId) =>
+        this.cleanupSession(sessionId, { replenishIdle: false }),
+      ),
     );
 
     // Cleanup all idle sessions
