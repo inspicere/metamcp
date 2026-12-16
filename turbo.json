@@ -4,6 +4,7 @@
   "globalEnv": [
     "PORT",
     "REVOKED_KEY_SWEEP_MS",
+    "PUBLIC_OPENAPI_ENABLED",
     "APP_URL",
     "METAMCP_ADMIN_EMAILS",
     "TRUST_PROXY",
