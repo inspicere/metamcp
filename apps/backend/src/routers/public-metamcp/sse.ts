@@ -15,11 +15,16 @@ import { extractClientHeaders } from "../../lib/metamcp/header-forwarding";
 import { MetaMCPHandlerContext } from "../../lib/metamcp/metamcp-middleware/functional-middleware";
 import { metaMcpServerPool } from "../../lib/metamcp/metamcp-server-pool";
 import { SessionLifetimeManagerImpl } from "../../lib/session-lifetime-manager";
+import { SessionOwners, sessionPrincipal } from "../../lib/session-owner";
 
 const sseRouter = express.Router();
 
 // Session lifetime manager for SSE sessions
 const sessionManager = new SessionLifetimeManagerImpl<Transport>("SSE");
+
+// Who opened each SSE stream. /message is accepted only from the same key (or OAuth user) on the
+// same endpoint; anyone else gets the same 404 as an unknown session ID.
+const sessionOwners = new SessionOwners();
 
 function getRequestContext(
   req: ApiKeyAuthenticatedRequest,
@@ -53,6 +58,7 @@ const cleanupSession = async (sessionId: string, transport?: Transport) => {
 
     // Remove from session manager
     sessionManager.removeSession(sessionId);
+    sessionOwners.delete(sessionId);
 
     // Clean up MetaMCP server pool session
     await metaMcpServerPool.cleanupSession(sessionId);
@@ -62,6 +68,7 @@ const cleanupSession = async (sessionId: string, transport?: Transport) => {
     logger.error(`Error during cleanup of session ${sessionId}:`, error);
     // Even if cleanup fails, remove the session from manager to prevent memory leaks
     sessionManager.removeSession(sessionId);
+    sessionOwners.delete(sessionId);
     logger.info(`Removed orphaned session ${sessionId} due to cleanup error`);
     throw error;
   }
@@ -80,6 +87,10 @@ sseRouter.get(
       logger.info(
         `New public endpoint SSE connection request for ${endpointName} -> namespace ${namespaceUuid}`,
       );
+
+      // Who is opening the stream; fails before anything is created if the auth middleware
+      // left the caller's identity out.
+      const principal = sessionPrincipal(authReq);
 
       const webAppTransport = new SSEServerTransport(
         `/metamcp/${endpointName}/message`,
@@ -115,6 +126,7 @@ sseRouter.get(
       );
 
       sessionManager.addSession(sessionId, webAppTransport);
+      sessionOwners.set(sessionId, principal);
 
       // Handle cleanup when connection closes
       res.on("close", async () => {
@@ -150,7 +162,13 @@ sseRouter.post(
       const transport = sessionManager.getSession(
         sessionId as string,
       ) as SSEServerTransport;
-      if (!transport) {
+      if (
+        !transport ||
+        !sessionOwners.owns(
+          sessionId as string,
+          sessionPrincipal(req as ApiKeyAuthenticatedRequest),
+        )
+      ) {
         res.status(404).end("Session not found");
         return;
       }
